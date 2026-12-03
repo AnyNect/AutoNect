@@ -4,6 +4,7 @@ import base64
 import logging
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 from markdownify import markdownify as md
 from src.ai.provider import AIProvider
 from src.browser.manager import BrowserManager
@@ -32,6 +33,7 @@ except FileNotFoundError:
         "primary_button": 'div[role="button"].ds-button--primary:not(.ds-button--disabled)',
     }
     logger.warning("Selectors file not found; using built‑in fallback selectors")
+
 
 class DeepSeekProvider(AIProvider):
     def __init__(self):
@@ -73,9 +75,34 @@ class DeepSeekProvider(AIProvider):
         # at startup bubbled up through lifespan and killed the whole
         # server (2026-10-16).
         target = self._saved_url() or self.base_url
-        if target not in self.page.url:
-            logger.info("Navigating to %s", target)
+
+        def hostname(url):
+            try:
+                return urlsplit(url).hostname
+            except (TypeError, ValueError):
+                return None
+
+        provider_host = hostname(self.base_url)
+        current_url = self.page.url
+
+        # Never navigate a third-party page. Create a separate tab instead.
+        if (
+            current_url
+            and current_url != "about:blank"
+            and hostname(current_url) != provider_host
+        ):
+            logger.warning(
+                "Current page is not DeepSeek (%s); preserving it and "
+                "creating a separate provider tab.",
+                current_url,
+            )
+            self.page = self.browser.new_page()
+            current_url = self.page.url
+
+        if target not in current_url:
+            logger.info("Navigating provider page to %s", target)
             last_err = None
+
             for attempt in range(1, 4):
                 try:
                     self.page.goto(target, timeout=30000)
@@ -83,11 +110,17 @@ class DeepSeekProvider(AIProvider):
                     break
                 except Exception as e:
                     last_err = e
-                    logger.warning("Navigation attempt %d/3 failed: %s", attempt, e)
+                    logger.warning(
+                        "Navigation attempt %d/3 failed: %s",
+                        attempt,
+                        e,
+                    )
                     if attempt < 3:
                         time.sleep(2 * attempt)
+
             if last_err is not None:
                 raise last_err
+
             try:
                 self.page.wait_for_load_state("networkidle", timeout=15000)
             except Exception:
@@ -104,14 +137,14 @@ class DeepSeekProvider(AIProvider):
         try:
             self.page.evaluate("1")
         except Exception as e:
-            logger.warning("Page is closed or unresponsive: %s", e)
-            logger.info("Attempting to reconnect...")
-            try:
-                self.browser.close()
-            except Exception:
-                pass
-            self.connect()
-            time.sleep(1)
+            logger.error(
+                "DeepSeek page is unavailable or unresponsive: %s",
+                e,
+            )
+            raise RuntimeError(
+                "DeepSeek page is unavailable. Browser context was "
+                "left open to preserve existing sessions and tabs."
+            ) from e
 
     def _is_processing(self):
         """True while DeepSeek is generating a reply.
