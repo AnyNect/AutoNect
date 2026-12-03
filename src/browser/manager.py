@@ -1,12 +1,23 @@
 import logging
 import os
 import time
-from playwright.sync_api import sync_playwright
+from urllib.parse import urlsplit
 from patchright.sync_api import sync_playwright as patchright_playwright
 
 from src.core.config import config
 
 logger = logging.getLogger(__name__)
+
+
+def _is_deepseek_url(url):
+    try:
+        hostname = urlsplit(url).hostname or ""
+        return (
+            hostname == "chat.deepseek.com"
+            or hostname.endswith(".chat.deepseek.com")
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _goto_with_retry(page, url, attempts=4, logger=None):
@@ -54,46 +65,42 @@ class BrowserManager:
         self.context = None
         self.page = None
 
+    def new_page(self):
+        """Create a page without disturbing existing browser tabs."""
+        if self.context is not None:
+            self.page = self.context.new_page()
+        elif self.browser is not None:
+            self.page = self.browser.new_page()
+        else:
+            raise RuntimeError("Browser is not running")
+
+        return self.page
+
     def launch(self):
-        # ── Common anti‑detection arguments ──
+        # Keep flags minimal so Google OAuth cross-origin iframes and
+        # site isolation work normally, while Patchright handles CDP stealth.
         common_args = [
             "--disable-blink-features=AutomationControlled",
             "--disable-dev-shm-usage",
             "--no-sandbox",
             "--disable-setuid-sandbox",
-            "--disable-web-security",
-            "--disable-features=IsolateOrigins,site-per-process",
-            "--disable-site-isolation-trials",
-            "--disable-features=BlockInsecurePrivateNetworkRequests",
         ]
 
-        # Use a realistic user agent (matches Thorium/Chrome on Linux)
-        user_agent = (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.6099.109 Safari/537.36"
-        )
-
         if self.headless:
-            logger.info("Starting Patchright headless (with anti‑detection flags)")
+            logger.info("Starting Patchright headless")
             self.playwright = patchright_playwright().start()
             self.browser = self.playwright.chromium.launch(
                 headless=True,
                 args=common_args
             )
             self.page = self.browser.new_page(
-                user_agent=user_agent,
                 viewport={"width": 1280, "height": 720},
                 locale="en-US",
                 timezone_id="America/New_York",
-                extra_http_headers={
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                },
             )
         else:
-            logger.info("Starting Thorium headed (with anti‑detection flags)")
-            self.playwright = sync_playwright().start()
+            logger.info("Starting Thorium headed via Patchright")
+            self.playwright = patchright_playwright().start()
 
             self.context = self.playwright.chromium.launch_persistent_context(
                 user_data_dir=(
@@ -106,28 +113,26 @@ class BrowserManager:
                 ),
                 headless=False,
                 args=common_args,
-                user_agent=user_agent,
-                viewport={"width": 1280, "height": 720},
-                locale="en-US",
-                timezone_id="America/New_York",
-                extra_http_headers={
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                },
+                no_viewport=True,
             )
 
             existing_pages = self.context.pages
-            if existing_pages:
-                self.page = existing_pages[-1]
-                logger.info("Reusing existing page: %s", self.page.url)
-                if "chat.deepseek.com" not in self.page.url:
-                    logger.debug("Navigating existing page to DeepSeek")
-                    _goto_with_retry(self.page, "https://chat.deepseek.com", logger=logger)
+
+            # Reuse a DeepSeek tab, never an unrelated tab.
+            self.page = next(
+                (page for page in reversed(existing_pages)
+                 if _is_deepseek_url(page.url)),
+                None,
+            )
+
+            if self.page:
+                logger.info("Reusing DeepSeek page: %s", self.page.url)
             else:
                 self.page = self.context.new_page()
-                logger.info("No existing page, creating new one")
-                _goto_with_retry(self.page, "https://chat.deepseek.com", logger=logger)
+                logger.info(
+                    "No DeepSeek page found; created a separate tab. "
+                    "Existing tabs were left untouched."
+                )
 
         logger.info("Browser ready")
         return self.page
