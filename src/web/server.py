@@ -33,6 +33,7 @@ from src.skills import research as _research
 from src.security import CommandGuard
 from src.security.syntax import check_bash_syntax
 from src.core.config import config
+from src.text.compress import compress as _compress, verify as _compress_verify
 from src.database import upsert_chat, add_message, get_chat_list, get_chat, get_chat_by_url, update_chat, delete_chat, update_chat_name, chat_exists
 
 # =============================================================================
@@ -913,7 +914,46 @@ async def ai_feedback(request: AIFeedbackRequest):
             command_display = " ; ".join(
                 c.get('command', '') for c in cmds) or "multiple commands"
 
+        # TOKEN OPTIMIZER (2026-12-08): losslessly compress stdout/stderr
+        # BEFORE any destructive tail. compress() strips ANSI and collapses
+        # identical-line runs; verify() proves no hash/path/url/version/number
+        # was lost. If verify reports ANY loss, the original field is kept --
+        # the optimizer can never silently drop load-bearing text. Result: a
+        # large log that compresses under the threshold is inlined WHOLE
+        # instead of being tailed to 7 KB.
+        _pre_opt_size = len(stdout_content) if stdout_content else 0
+        def _opt_field(txt):
+            if not txt:
+                return txt
+            try:
+                c = _compress(txt)
+            except Exception:
+                return txt
+            if _compress_verify(txt, c):
+                return txt
+            return c
+        if is_multi:
+            cmds = [
+                {**c,
+                 'stdout': _opt_field(c.get('stdout', '')),
+                 'stderr': _opt_field(c.get('stderr', ''))}
+                for c in cmds
+            ]
+            stdout_content = _assemble(cmds)
+        elif stdout_content:
+            stdout_content = _opt_field(stdout_content)
+        _post_opt_size = len(stdout_content) if stdout_content else 0
+        if _pre_opt_size != _post_opt_size:
+            logger.info(
+                "Token optimizer: output %d -> %d bytes (%d%% saved)",
+                _pre_opt_size, _post_opt_size,
+                round(100 * (1 - _post_opt_size / _pre_opt_size))
+                if _pre_opt_size else 0,
+            )
+
         # Original (pre-truncation) size drives the file-vs-inline decision.
+        # Use the POST-optimizer size: compressed content that now fits under
+        # the threshold should be inlined, not treated as oversized.
         original_size = len(stdout_content) if stdout_content else 0
 
         # Ceiling: above OUTPUT_FILE_THRESHOLD (50 KB), tail to the last
