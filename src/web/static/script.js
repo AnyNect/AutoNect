@@ -793,6 +793,18 @@ async function maybeFlushQueueInjections() {
 function processNextQueueTask() {
     _processNextQueueTaskInner();
     maybeFlushQueueInjections();
+    maybeRunDeferredRestartReport();
+}
+
+/* Run a restart report that was deferred while commands were pending,
+   once the app is genuinely idle. Called from every queue-drain point. */
+function maybeRunDeferredRestartReport() {
+    if (!_deferredRestartReport) return;
+    if (isProcessing) return;
+    if (hasPendingCommandWork()) return;
+    const next = _deferredRestartReport;
+    _deferredRestartReport = null;
+    _runRestartReportTurn(next);
 }
 
 function _processNextQueueTaskInner() {
@@ -1660,9 +1672,37 @@ function connectEventSocket() {
     ws.onerror = () => { try { ws.close(); } catch (e) {} };
 }
 
+let _restartReportSig = null;       // dedupe identical redeliveries
+let _deferredRestartReport = null;  // report held back while commands run
+
 async function forwardRestartReport(content) {
+    // Ack FIRST, unconditionally: the server keeps the report in a
+    // pending buffer and replays it to every new /ws/events subscriber.
+    // A missed ack means redelivery on every reconnect.
+    try { await fetch('/api/restart-report/ack', { method: 'POST' }); }
+    catch (e) { logger.warn('restart report ack failed', e); }
+
+    // Dedupe + queue-bypass gate, unit-tested in
+    // src/web/static/restart_report.js (tests/test_restart_report_gate.js).
+    const decision = decideRestartReport(content, {
+        lastSig: _restartReportSig,
+        hasPendingCommandWork: hasPendingCommandWork(),
+    });
+    if (decision.action === 'duplicate') {
+        logger.info('restart report: duplicate ignored');
+        return;
+    }
+    _restartReportSig = decision.sig;
+    if (decision.action === 'defer') {
+        _deferredRestartReport = content;
+        logger.info('restart report deferred: command work pending');
+        return;
+    }
+    await _runRestartReportTurn(content);
+}
+
+async function _runRestartReportTurn(content) {
     try {
-        await fetch('/api/restart-report/ack', { method: 'POST' });
         logger.info('Forwarding restart report to AI (event)', { bytes: content.length });
         isProcessing = true;
         const resp = await postFeedbackWithRetry({
@@ -1677,9 +1717,15 @@ async function forwardRestartReport(content) {
     } catch (e) {
         logger.warn('restart report forward failed', e);
     } finally {
-        isProcessing = false;
-        sendBtn.disabled = !promptInput.value.trim();
-        processNextQueueTask();
+        // Mirror maybeFlushQueueInjections: never clear busy or drain the
+        // queue while command work is still pending.
+        if (hasPendingCommandWork()) {
+            logger.debug('restart report done; command work pending -- staying busy');
+        } else {
+            isProcessing = false;
+            sendBtn.disabled = !promptInput.value.trim();
+            processNextQueueTask();
+        }
     }
 }
 
