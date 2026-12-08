@@ -1,4 +1,5 @@
 import queue
+import secrets
 import time
 import logging
 
@@ -21,41 +22,41 @@ class DOMObserver:
 
     _MAX_QUEUED_EVENTS = 200
 
-    _OBSERVER_JS = """
+    _OBSERVER_JS_TEMPLATE = """
         (() => {
+            const bridgeName = __BRIDGE_NAME__;
+            const guardKey = __GUARD_KEY__;
+            if (window[guardKey]) return;
+            Object.defineProperty(window, guardKey, {
+                value: true,
+                configurable: false,
+                enumerable: false,
+                writable: false,
+            });
+
+            let lastTitle = document.title || '';
+
+            const emit = () => {
+                const t = document.title || '';
+                if (t === lastTitle) return;
+                lastTitle = t;
+                try {
+                    window[bridgeName]({
+                        type: 'title',
+                        title: t,
+                        path: location.pathname || '',
+                    });
+                } catch (e) { /* swallow */ }
+            };
+
             const install = () => {
-                if (window.__autonect_observer) return;
-
-                let lastTitle = document.title || '';
-
-                const emit = () => {
-                    const t = document.title || '';
-                    if (t === lastTitle) return;
-                    lastTitle = t;
-                    try {
-                        window.autonect_dom_event({
-                            type: 'title',
-                            title: t,
-                            path: location.pathname || '',
-                        });
-                    } catch (e) { /* swallow */ }
-                };
-
                 const observer = new MutationObserver(emit);
                 observer.observe(document.head || document.documentElement, {
                     childList: true,
                     subtree: true,
                     characterData: true,
                 });
-                window.__autonect_observer = observer;
-
-                try {
-                    window.autonect_dom_event({
-                        type: 'title',
-                        title: document.title || '',
-                        path: location.pathname || '',
-                    });
-                } catch (e) { /* swallow */ }
+                emit();
             };
 
             if (document.head || document.body) {
@@ -73,6 +74,14 @@ class DOMObserver:
         self.events = queue.Queue(maxsize=self._MAX_QUEUED_EVENTS)
         self.listeners = []
         self._running = False
+        suffix = secrets.token_hex(8)
+        self._bridge_name = f"_cb_{suffix}"
+        self._guard_key = f"_g_{suffix}"
+        self._observer_js = (
+            self._OBSERVER_JS_TEMPLATE
+            .replace("__BRIDGE_NAME__", repr(self._bridge_name))
+            .replace("__GUARD_KEY__", repr(self._guard_key))
+        )
 
     def start(self):
         """
@@ -84,13 +93,13 @@ class DOMObserver:
         the currently-loaded document.
         """
         logger.info("Starting DOM observer...")
-        self.page.expose_function("autonect_dom_event", self.handle_event)
+        self.page.expose_function(self._bridge_name, self.handle_event)
 
         # Persist across navigations.
-        self.page.add_init_script(self._OBSERVER_JS)
+        self.page.add_init_script(self._observer_js)
         # Cover the document that is already open right now.
         try:
-            self.page.evaluate(self._OBSERVER_JS)
+            self.page.evaluate(self._observer_js)
         except Exception:
             logger.exception("Failed to install observer on current document")
 
