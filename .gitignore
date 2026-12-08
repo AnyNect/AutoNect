@@ -63,3 +63,4 @@ data
 
 # local TLS certs (private key — never commit)
 certs/
+User/.context_cache/

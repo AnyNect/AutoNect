@@ -1135,16 +1135,72 @@ CONTEXT_READ_ORDER = [
 
 CONTEXT_ROOT = Path("User")
 
+# Token optimisation (2026-12-08): the append-only session logs are
+# newest-first and grow without bound; attaching them whole costs
+# ~196 KB/turn. Files listed here are attached as a HEAD slice (their
+# newest entries) materialised into a cache dir. The originals are
+# never modified. Small reference files are attached whole.
+CONTEXT_HEAD_LIMIT = {
+    "NEXT_SESSION.md": 12_000,
+    "projects/AutoNect/HANDOFF.md": 16_000,
+    "projects/Raji'/HANDOFF.md": 12_000,
+}
+CONTEXT_CACHE_DIR = CONTEXT_ROOT / ".context_cache"
+
+
+def _materialize(rel, src):
+    """Return the path to attach for one read-order file.
+
+    Files in CONTEXT_HEAD_LIMIT that exceed their cap are attached as a
+    head slice (newest-first logs keep their newest entries). The
+    original is never modified; a cached copy is written under
+    User/.context_cache.
+    """
+    limit = CONTEXT_HEAD_LIMIT.get(rel)
+    try:
+        size = src.stat().st_size
+    except OSError:
+        return str(src.resolve())
+    if not limit or size <= limit:
+        return str(src.resolve())
+    CONTEXT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    stem = rel[:-3] if rel.endswith(".md") else rel
+    safe = stem.replace("/", "__").replace("'", "_").replace(" ", "_")
+    cache = CONTEXT_CACHE_DIR / (safe + ".head.md")
+    data = src.read_bytes()[:limit]
+    cut = data.rfind(b"\n")
+    if cut > 0:
+        data = data[: cut + 1]
+    marker = (
+        b"\n<!-- context truncated: attached newest "
+        + str(len(data)).encode()
+        + b" of "
+        + str(size).encode()
+        + b" bytes to save tokens; full file on disk -->\n"
+    )
+    cache.write_bytes(data + marker)
+    logger.info(
+        "Context head-limit: %s %d -> %d bytes", rel, size, len(data) + len(marker)
+    )
+    return str(cache.resolve())
+
 
 def _resolve_context_files():
-    """Absolute paths of the read-order files that exist."""
+    """Absolute paths of the read-order files that exist (head-limited)."""
     out = []
+    total = 0
     for rel in CONTEXT_READ_ORDER:
         cand = CONTEXT_ROOT / rel
         if cand.exists():
-            out.append(str(cand.resolve()))
+            p = _materialize(rel, cand)
+            try:
+                total += Path(p).stat().st_size
+            except OSError:
+                pass
+            out.append(p)
         else:
             logger.warning("context file missing, skipped: %s", cand)
+    logger.info("Load Context: %d file(s), %d bytes total", len(out), total)
     return out
 
 
