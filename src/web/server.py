@@ -25,6 +25,8 @@ from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.ai.providers.deepseek import DeepSeekProvider
+from src.ai.providers.gemini import GeminiProvider
+from src.database import get_chat_provider
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
 from src.skills import queue_runner as _queue_runner
@@ -90,7 +92,9 @@ logger = logging.getLogger(__name__)
 
 _provider_executor = ThreadPoolExecutor(max_workers=1)
 
-provider: DeepSeekProvider | None = None
+provider = None                      # the ACTIVE provider instance
+_active_provider_name: str = "deepseek"
+_provider_switch_lock = __import__("threading").Lock()
 guard = CommandGuard()
 
 # Chat id of the conversation the user is currently on. Set by /api/chat.
@@ -293,6 +297,60 @@ def _maybe_start_stt():
     _start_stt_process(force=False)
 
 
+PROVIDER_CLASSES = {"deepseek": DeepSeekProvider, "gemini": GeminiProvider}
+
+
+def _new_provider(name: str):
+    return PROVIDER_CLASSES.get(name, DeepSeekProvider)()
+
+
+async def ensure_provider(name: str):
+    """Make ``name`` the active provider, swapping if necessary.
+
+    ONE browser profile means only one provider's browser can be live at
+    a time: switching closes the old provider (its own BrowserManager
+    releases the profile lock) and connects the new one. A switch only
+    happens when a chat locked to the other provider is opened -- a
+    conversation's provider never changes mid-chat.
+    """
+    global provider, _active_provider_name
+    name = (name or "deepseek").lower()
+    if name not in PROVIDER_CLASSES:
+        name = "deepseek"
+    if provider is not None and _active_provider_name == name:
+        return provider
+
+    def _swap():
+        global provider, _active_provider_name
+        with _provider_switch_lock:
+            if provider is not None and _active_provider_name == name:
+                return provider
+            if provider is not None:
+                logger.info("Provider switch: closing %s", _active_provider_name)
+                try:
+                    provider.close()
+                except Exception:
+                    logger.exception("Error closing provider %s", _active_provider_name)
+            logger.info("Provider switch: connecting %s", name)
+            new_p = _new_provider(name)
+            new_p.connect()
+            provider = new_p
+            _active_provider_name = name
+            # The title-sync observer lives on the provider; a swap must
+            # re-subscribe the shared callback or title sync goes dark.
+            try:
+                if getattr(new_p, "observer", None):
+                    new_p.observer.subscribe(_on_dom_event)
+                    logger.info("Re-subscribed DOM observer after provider swap")
+            except Exception:
+                logger.exception("Observer re-subscribe after swap failed (non-fatal)")
+            logger.info("Provider switch complete: %s", name)
+            return provider
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_provider_executor, _swap)
+
+
 async def lifespan(app: FastAPI):
     global provider
     logger.info("Starting application lifespan")
@@ -305,7 +363,8 @@ async def lifespan(app: FastAPI):
         _maybe_start_stt()
     except Exception:
         logger.exception("STT auto-start failed (non-fatal)")
-    provider = DeepSeekProvider()
+    _boot_name = (config.get("ai", "provider", default="deepseek") or "deepseek").lower()
+    provider = _new_provider(_boot_name)
     # A failed DeepSeek connect must NOT kill the server. The browser is a
     # flaky dependency (ERR_NETWORK_CHANGED, a login wall, a slow DNS).
     # Before this, one transient failure raised out of lifespan, uvicorn
@@ -321,12 +380,12 @@ async def lifespan(app: FastAPI):
             _connected = True
             break
         except Exception as e:
-            logger.warning("DeepSeek connect attempt %d/3 failed: %s", attempt, e)
+            logger.warning("%s connect attempt %d/3 failed: %s", _boot_name, attempt, e)
             if attempt < 3:
                 await asyncio.sleep(2 * attempt)
 
     if _connected:
-        logger.info("DeepSeek provider connected")
+        logger.info("%s provider connected", _boot_name)
         try:
             await loop.run_in_executor(_provider_executor, _restore_last_url)
             _load_pending_restart_report()
@@ -336,8 +395,8 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.exception("Post-connect setup failed (non-fatal)")
     else:
-        logger.error("DeepSeek provider NOT connected after 3 attempts -- "
-                     "starting in degraded state; UI + local skills stay up.")
+        logger.error("%s provider NOT connected after 3 attempts -- "
+                     "starting in degraded state; UI + local skills stay up.", _boot_name)
 
     _host = os.environ.get("AUTONECT_HOST", "127.0.0.1")
     _port = os.environ.get("AUTONECT_PORT", "8000")
@@ -382,6 +441,7 @@ class ChatRequest(BaseModel):
     prompt: str
     session_id: Optional[str] = None
     load_context: bool = False
+    provider: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -707,6 +767,20 @@ async def chat(request: ChatRequest):
     if request.session_id is None:
         request.session_id = str(uuid.uuid4())
 
+    # Resolve the provider: an existing chat is LOCKED to the provider it
+    # was created with; a new chat takes the request's pick (or deepseek).
+    if is_new_chat:
+        chat_provider = (request.provider or "deepseek").lower()
+    else:
+        chat_provider = get_chat_provider(request.session_id)
+    try:
+        await ensure_provider(chat_provider)
+    except Exception as e:
+        logger.exception("Provider swap to %s failed", chat_provider)
+        return JSONResponse(status_code=503, content={
+            "error": f"Could not switch to provider '{chat_provider}': {e}"})
+    logger.info("Chat provider resolved: %s (new=%s)", chat_provider, is_new_chat)
+
     if is_new_chat:
         logger.info("New session created: %s", request.session_id)
         full_prompt = f"{SYSTEM_PROMPT}\n\n{request.prompt}" if SYSTEM_PROMPT else request.prompt
@@ -801,7 +875,8 @@ async def chat(request: ChatRequest):
         deepseek_url = await loop.run_in_executor(_provider_executor, _grab_url)
         await loop.run_in_executor(_provider_executor, _save_last_url)
         chat_name = request.prompt[:50] if is_new_chat else None
-        upsert_chat(request.session_id, deepseek_url, chat_name)
+        upsert_chat(request.session_id, deepseek_url, chat_name,
+                    provider=chat_provider if is_new_chat else None)
 
         add_message(request.session_id, "user", request.prompt)
         add_message(request.session_id, "assistant", answer, thinking, commands)

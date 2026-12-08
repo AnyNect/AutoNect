@@ -64,6 +64,32 @@ let pendingFeedback = 0;
 // long conversations. Tune this value if 10 feels too aggressive.
 const MAX_RENDERED_MESSAGES = 10;
 
+/* ── Provider selection (one provider per chat, locked) ──
+   The picker chooses the provider for the NEXT new chat. An existing
+   chat is locked to the provider it was created with; the backend
+   enforces that from the DB, so this is purely the UI surface. */
+function providerUrl(name) {
+    return name === 'gemini'
+        ? 'https://gemini.google.com/app'
+        : 'https://chat.deepseek.com/';
+}
+function getSelectedProvider() {
+    const el = document.getElementById('providerSelect');
+    return el ? el.value : 'deepseek';
+}
+function setSelectedProvider(name, disable) {
+    const el = document.getElementById('providerSelect');
+    if (!el) return;
+    el.value = name || 'deepseek';
+    el.disabled = !!disable;
+}
+function syncProviderBadge() {
+    const badge = document.querySelector('.brand-version');
+    if (!badge) return;
+    const name = getSelectedProvider();
+    badge.textContent = name === 'gemini' ? 'Gemini' : 'DeepSeek';
+}
+
 /* ── Syntax Highlighting ── */
 marked.setOptions({
     highlight: function(code, lang) {
@@ -227,6 +253,12 @@ async function loadChat(chatId) {
         if (!response.ok) throw new Error('Failed to load chat');
         const data = await response.json();
         currentChatId = chatId;
+        // Reflect the chat's locked provider; the picker is read-only
+        // while an existing chat is open.
+        if (data.provider) {
+            setSelectedProvider(data.provider, true);
+            syncProviderBadge();
+        }
         
         if (data.deepseek_url) {
             fetch('/api/browser/navigate', {
@@ -308,6 +340,8 @@ async function loadContextChat() {
 
     // Reset to a fresh chat view.
     currentChatId = null;
+    setSelectedProvider(getSelectedProvider(), false);
+    syncProviderBadge();
     chatArea.innerHTML = '';
     const welcomeDiv = document.createElement('div');
     welcomeDiv.className = 'message-row assistant';
@@ -320,18 +354,19 @@ async function loadContextChat() {
     isProcessing = true;
     showLoading();
     try {
-        // Fresh DeepSeek chat, then the attach request.
+        // Fresh chat on the selected provider, then the attach request.
         await fetch('/api/browser/navigate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: 'https://chat.deepseek.com/' })
+            body: JSON.stringify({ url: providerUrl(getSelectedProvider()) })
         });
         renderChatList();
         toggleSidebar(false);
 
         logger.info('Load Context: requesting attached read-order files');
         const response = await postWithRetry('/api/chat', {
-            prompt: '', session_id: null, load_context: true
+            prompt: '', session_id: null, load_context: true,
+            provider: getSelectedProvider()
         });
         if (!response.ok) throw new Error('Server returned ' + response.status);
         const data = await response.json();
@@ -380,7 +415,7 @@ async function newChat() {
     fetch('/api/browser/navigate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: 'https://chat.deepseek.com/' })
+        body: JSON.stringify({ url: providerUrl(getSelectedProvider()) })
     }).catch(err => logger.error('Navigation error', err));
     
     renderChatList();
@@ -495,6 +530,11 @@ async function restoreLastChat() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    try {
+        syncProviderBadge();
+        const sel = document.getElementById('providerSelect');
+        if (sel) sel.addEventListener('change', syncProviderBadge);
+    } catch (e) { /* picker absent */ }
     const saved = localStorage.getItem('sidebarOpen');
     if (saved !== null) {
         sidebarOpen = saved === 'true';
@@ -665,8 +705,11 @@ async function sendToAI(promptText) {
     const chatId = currentChatId || null;
     try {
         logger.debug('Sending to AI', { chatId, prompt: promptText.substring(0, 50) });
-        const response = await postWithRetry('/api/chat',
-            { prompt: promptText, session_id: chatId });
+        const body = { prompt: promptText, session_id: chatId };
+        // Only a new chat chooses a provider; existing chats are locked
+        // server-side from the DB.
+        if (!chatId) body.provider = getSelectedProvider();
+        const response = await postWithRetry('/api/chat', body);
         if (!response.ok) throw new Error('Server returned ' + response.status);
         const data = await response.json();
         logger.info('AI response received', { commands: data.commands?.length || 0 });

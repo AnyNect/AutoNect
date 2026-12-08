@@ -21,7 +21,7 @@ def test_lifespan_does_not_reraise_on_connect_failure():
     # The old code did:  except Exception: logger.exception(...); raise
     # which aborts startup. Find the lifespan connect block and assert it
     # carries a retry loop and no bare re-raise of the connect error.
-    i = SERVER.index("provider = DeepSeekProvider()")
+    i = SERVER.index("provider = _new_provider(_boot_name)")
     block = SERVER[i:i + 2000]
     assert "for attempt in range(1, 4)" in block, "no connect retry loop"
     assert "_connected" in block, "no degraded-state flag"

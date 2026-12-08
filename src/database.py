@@ -30,6 +30,12 @@ def _init_db(conn):
         conn.execute("ALTER TABLE chats ADD COLUMN is_custom_name INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass  # column already exists
+    # Provider lock (2026-12-08): a chat is bound to one AI provider at
+    # creation and keeps it for life.
+    try:
+        conn.execute("ALTER TABLE chats ADD COLUMN provider TEXT DEFAULT 'deepseek'")
+    except sqlite3.OperationalError:
+        pass  # column already exists
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS messages (
@@ -48,14 +54,14 @@ def _init_db(conn):
 
 # ── Chat CRUD ──
 
-def upsert_chat(chat_id: str, deepseek_url: Optional[str] = None, name: Optional[str] = None, pinned: Optional[bool] = None, is_custom_name: Optional[bool] = None):
+def upsert_chat(chat_id: str, deepseek_url: Optional[str] = None, name: Optional[str] = None, pinned: Optional[bool] = None, is_custom_name: Optional[bool] = None, provider: Optional[str] = None):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT id FROM chats WHERE id = ?", (chat_id,))
     if cur.fetchone() is None:
         cur.execute(
-            "INSERT INTO chats (id, deepseek_url, name, pinned, is_custom_name) VALUES (?, ?, ?, ?, ?)",
-            (chat_id, deepseek_url, name or f"Chat {chat_id[:8]}", 1 if pinned else 0, 1 if is_custom_name else 0)
+            "INSERT INTO chats (id, deepseek_url, name, pinned, is_custom_name, provider) VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, deepseek_url, name or f"Chat {chat_id[:8]}", 1 if pinned else 0, 1 if is_custom_name else 0, provider or "deepseek")
         )
     else:
         updates = []
@@ -72,6 +78,9 @@ def upsert_chat(chat_id: str, deepseek_url: Optional[str] = None, name: Optional
         if is_custom_name is not None:
             updates.append("is_custom_name = ?")
             params.append(1 if is_custom_name else 0)
+        if provider is not None:
+            updates.append("provider = ?")
+            params.append(provider)
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
             params.append(chat_id)
@@ -118,6 +127,7 @@ def get_chat_list():
     cur = conn.cursor()
     cur.execute("""
         SELECT c.id, c.name, c.pinned, c.deepseek_url, c.updated_at, c.is_custom_name,
+               COALESCE(c.provider, 'deepseek') AS provider,
                (SELECT content FROM messages WHERE chat_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message
         FROM chats c
         ORDER BY c.pinned DESC, c.updated_at DESC
@@ -138,6 +148,14 @@ def get_chat(chat_id: str):
     messages = [dict(row) for row in cur.fetchall()]
     conn.close()
     return {**dict(chat), "messages": messages}
+
+def get_chat_provider(chat_id: str) -> str:
+    """The provider a chat is locked to. Defaults to deepseek."""
+    conn = get_db()
+    cur = conn.execute("SELECT provider FROM chats WHERE id = ?", (chat_id,))
+    row = cur.fetchone()
+    return (row["provider"] if row and row["provider"] else "deepseek")
+
 
 def update_chat(chat_id: str, name: Optional[str] = None, pinned: Optional[bool] = None):
     conn = get_db()
