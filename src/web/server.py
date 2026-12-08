@@ -1412,9 +1412,14 @@ async def navigate_browser(request: NavigateRequest):
 
     def _navigate():
         try:
-            provider.page.goto(url, timeout=30000)
-            provider.page.wait_for_load_state("networkidle")
-            logger.info("Navigation successful")
+            # domcontentloaded, NOT networkidle: Gemini's SPA holds
+            # long-lived connections and never reaches networkidle, so
+            # the old networkidle wait burned the full 30s on every
+            # Gemini navigation. domcontentloaded fires quickly for
+            # both DeepSeek and Gemini.
+            provider.page.goto(url, timeout=45000,
+                               wait_until="domcontentloaded")
+            logger.info("Navigation successful (domcontentloaded)")
         except Exception as e:
             logger.exception("Navigation failed: %s", e)
             raise

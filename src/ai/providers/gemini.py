@@ -183,10 +183,18 @@ class GeminiProvider(AIProvider):
                 self.page.keyboard.press("Backspace")
                 self.page.keyboard.insert_text(prompt)
                 time.sleep(0.4)
-                # The send button only exists once the box has input.
-                self.page.wait_for_selector(send_btn, state="attached", timeout=10000)
-                self.page.click(send_btn)
-                logger.info("Prompt sent to Gemini (attempt %d)", attempt)
+                # The send button renders only once the box has input, and
+                # on a cold SPA load it can lag for several seconds. Enter
+                # submits in the default Gemini config, so try the button
+                # briefly and fall back to Enter rather than burning a 10s
+                # timeout on every cold send.
+                try:
+                    self.page.wait_for_selector(send_btn, state="attached", timeout=3000)
+                    self.page.click(send_btn)
+                    logger.info("Prompt sent to Gemini via button (attempt %d)", attempt)
+                except Exception:
+                    self.page.keyboard.press("Enter")
+                    logger.info("Prompt sent to Gemini via Enter (attempt %d)", attempt)
                 return
             except Exception as e:
                 logger.warning("Gemini send attempt %d/%d failed: %s",
