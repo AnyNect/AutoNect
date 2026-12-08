@@ -33,7 +33,7 @@ from src.skills import research as _research
 from src.security import CommandGuard
 from src.security.syntax import check_bash_syntax
 from src.core.config import config
-from src.text.compress import compress as _compress, verify as _compress_verify
+from src.text.optimize import optimize_output as _optimize_output
 from src.database import upsert_chat, add_message, get_chat_list, get_chat, get_chat_by_url, update_chat, delete_chat, update_chat_name, chat_exists
 
 # =============================================================================
@@ -926,12 +926,9 @@ async def ai_feedback(request: AIFeedbackRequest):
             if not txt:
                 return txt
             try:
-                c = _compress(txt)
+                return _optimize_output(txt)
             except Exception:
                 return txt
-            if _compress_verify(txt, c):
-                return txt
-            return c
         if is_multi:
             cmds = [
                 {**c,

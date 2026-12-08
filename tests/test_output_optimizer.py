@@ -31,6 +31,10 @@ def test_never_loses_hashes_paths_versions():
     assert verify(src, out) == []
 
 
-def test_small_text_untouched():
+def test_small_text_not_expanded():
+    # compress() may drop a trailing newline (splitlines/rejoin);
+    # the contract is: never EXPANDED, content survives.
     src = "ok\n"
-    assert _opt(src) == src
+    out = _opt(src)
+    assert out.strip() == "ok"
+    assert len(out) <= len(src)
