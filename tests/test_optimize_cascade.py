@@ -15,6 +15,10 @@ def test_repetitive_log_crushed():
 
 
 def test_json_array_compressed():
+    import pytest
+    from src.text import optimize as _optmod
+    if _optmod._headroom() is None:
+        pytest.skip('headroom not installed; JSON path degrades to local')
     js = '{"items":[' + ','.join('{"id":%d,"name":"item%d","ok":true}' % (i, i) for i in range(200)) + ']}'
     out = optimize_output(js)
     assert len(out) < len(js)
