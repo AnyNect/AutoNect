@@ -385,7 +385,8 @@ async def lifespan(app: FastAPI):
                 await asyncio.sleep(2 * attempt)
 
     if _connected:
-        logger.info("%s provider connected", _boot_name)
+        _display = {"deepseek": "DeepSeek", "gemini": "Gemini"}.get(_boot_name, _boot_name)
+        logger.info("%s provider connected", _display)
         try:
             await loop.run_in_executor(_provider_executor, _restore_last_url)
             _load_pending_restart_report()

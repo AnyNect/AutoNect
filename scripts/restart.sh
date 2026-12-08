@@ -81,7 +81,7 @@ UP=0
 # already written AND blocks for new writes (inotify under the hood).
 # grep -m1 -q returns on the first match; timeout bounds the wait.
 # No sleep-poll.
-if timeout 120 stdbuf -oL -eL tail -n +1 -F "$LOG" 2>/dev/null | grep -m1 -q "DeepSeek provider connected"; then
+if timeout 120 stdbuf -oL -eL tail -n +1 -F "$LOG" 2>/dev/null | grep -m1 -qiE "(deepseek|gemini) provider connected"; then
     UP=1
 else
     UP=0
