@@ -59,6 +59,91 @@ except Exception as e:
     SELECTORS = dict(_FALLBACK)
 
 
+# ── structured extraction (mirrors DeepSeek: verbatim <pre>, placeholders) ──
+# Gemini renders code as plain <pre> whose textContent preserves whitespace,
+# with a language label (span) a few ancestors up. markdownify over raw HTML
+# collapses <pre> whitespace, so code MUST be captured verbatim first, swapped
+# for a placeholder, then re-inserted as a real fenced block. Skill languages
+# (command, attach, ...) keep their bare fence so server._extract_response can
+# find and run them.
+_EXTRACT_JS = r"""
+(() => {
+  const SEL = __SEL__;
+  const secs = document.querySelectorAll(SEL);
+  if (!secs.length) return {html: '', blocks: []};
+  const last = secs[secs.length - 1];
+  const kids = last.querySelectorAll(':scope > div');
+  const content = kids.length ? kids[0] : last;
+  const clone = content.cloneNode(true);
+
+  const LANG_RE = /^(python|py|javascript|js|typescript|ts|bash|shell|sh|zsh|command|queuecommand|attach|queueattach|kaggle|queuekaggle|research|queueresearch|json|html|css|xml|yaml|yml|sql|text|plaintext|c|cpp|c\+\+|java|go|rust|ruby|php|markdown|md|dockerfile|diff|console|output)$/i;
+  function langFor(pre) {
+    let e = pre;
+    for (let k = 0; k < 6 && e; k++) {
+      for (const x of e.querySelectorAll('*')) {
+        if (x.children.length) continue;
+        const t = (x.textContent || '').trim();
+        if (t && t.length <= 16 && LANG_RE.test(t)) return t.toLowerCase();
+      }
+      e = e.parentElement;
+    }
+    return '';
+  }
+
+  const livePres = [...content.querySelectorAll('pre')];
+  const clonePres = [...clone.querySelectorAll('pre')];
+  const blocks = [];
+  clonePres.forEach((pre, i) => {
+    let code = (livePres[i] ? livePres[i].textContent : pre.textContent) || '';
+    if (code.endsWith('\n')) code = code.slice(0, -1);  // drop the single trailing newline
+    blocks.push({ idx: i, code: code, lang: livePres[i] ? langFor(livePres[i]) : '' });
+    pre.parentNode.replaceChild(
+      document.createTextNode('\n\nGEMINICODEPH' + i + '\n\n'), pre);
+  });
+
+  // Strip only toolbar chrome from the NON-code remainder. Do NOT strip
+  // [aria-label] broadly -- that can delete the code wrapper.
+  clone.querySelectorAll('button, gem-icon, mat-icon').forEach(e => e.remove());
+  return { html: clone.innerHTML, blocks: blocks };
+})()
+"""
+
+_SKILL_LANGS = {
+    "command", "queuecommand", "attach", "queueattach",
+    "kaggle", "queuekaggle", "research", "queueresearch",
+}
+
+
+def _fence_for(text: str) -> str:
+    longest = run = 0
+    for ch in text:
+        run = run + 1 if ch == "`" else 0
+        longest = max(longest, run)
+    return "`" * max(3, longest + 1)
+
+
+def _build_markdown(html: str, blocks) -> str:
+    """markdownify the prose, then splice verbatim code back as fences."""
+    markdown = md(html or "", heading_style="ATX") if html else ""
+    markdown = re.sub(r'\n*Copy\n*', '\n', markdown)
+    markdown = re.sub(r'\n*Download\n*', '\n', markdown)
+    for b in blocks or []:
+        ph = "GEMINICODEPH%d" % b["idx"]
+        code = b.get("code", "") or ""
+        lang = (b.get("lang") or "").strip()
+        fence = _fence_for(code)
+        if lang in _SKILL_LANGS:
+            block = "\n\n%s%s\n%s\n%s\n\n" % (fence, lang, code, fence)
+        elif lang:
+            block = "\n\n%s%s\n%s\n%s\n\n" % (fence, lang, code, fence)
+        else:
+            block = "\n\n%s\n%s\n%s\n\n" % (fence, code, fence)
+        markdown = markdown.replace(ph, block)
+    markdown = re.sub(r'\s*GEMINICODEPH\d+\s*', '\n', markdown)
+    markdown = re.sub(r'\n{3,}', '\n\n', markdown).strip()
+    return markdown
+
+
 class GeminiProvider(AIProvider):
     def __init__(self):
         self.browser = BrowserManager()
@@ -236,27 +321,17 @@ class GeminiProvider(AIProvider):
     def get_response(self):
         self._wait_for_response()
         logger.info("Extracting Gemini response...")
-
-        # The response <section> holds two direct child divs: the
-        # content, then the actions toolbar (thumbs / copy / etc).
-        # Take the first, strip interactive chrome, convert to markdown
-        # so code fences survive for skill extraction.
-        html = self.page.evaluate("""() => {
-            const secs = document.querySelectorAll(%r);
-            if (!secs.length) return '';
-            const last = secs[secs.length - 1];
-            const kids = last.querySelectorAll(':scope > div');
-            const content = kids.length ? kids[0] : last;
-            const clone = content.cloneNode(true);
-            clone.querySelectorAll('button, mat-icon, gem-icon, [aria-label]').forEach(e => e.remove());
-            return clone.innerHTML;
-        }""" % self.selectors["model_response"])
-
-        markdown = md(html or "") if html else ""
-        markdown = re.sub(r'\n{3,}', '\n\n', markdown).strip()
-        logger.info("Gemini extraction complete (%d chars)", len(markdown))
-        # Code fences survive markdownify, so skill extraction happens
-        # in server._extract_response via extract_commands(answer).
+        try:
+            data = self.page.evaluate(
+                _EXTRACT_JS.replace("__SEL__", json.dumps(self.selectors["model_response"])))
+        except Exception as e:
+            logger.warning("Gemini structured extract failed (%s); fallback", e)
+            data = {"html": "", "blocks": []}
+        html = (data or {}).get("html", "") or ""
+        blocks = (data or {}).get("blocks", []) or []
+        markdown = _build_markdown(html, blocks)
+        logger.info("Gemini extraction complete (%d chars, %d code block(s))",
+                    len(markdown), len(blocks))
         return {"thinking": "", "answer": markdown, "commands": []}
 
     def close(self):
