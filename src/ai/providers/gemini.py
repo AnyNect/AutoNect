@@ -331,12 +331,15 @@ class GeminiProvider(AIProvider):
     # ── extract ──────────────────────────────────────────────────
 
     def _copy_last_response(self):
-        """Use Gemini's own "Copy response" button to get the exact
-        rendered markdown (fences + indentation intact).
+        """Copy the LAST response via Gemini's own "Copy response" button.
 
-        Requires a TRUSTED click (Playwright, force=True -- the section
-        overlays the button) after hovering to reveal the toolbar, plus
-        granted clipboard-read. Returns copied markdown or None.
+        Two details that bit us (2026-12-09):
+          * target the LAST model-response section, not the richest one,
+            and scope the button lookup to THAT section -- query_selector
+            on the page returns the first copy button (an early reply);
+          * the copy toolbar renders a beat AFTER the send/stop button
+            disappears, so wait for the button to appear before clicking.
+        Returns the copied markdown, or None to fall back to HTML.
         """
         try:
             try:
@@ -346,28 +349,37 @@ class GeminiProvider(AIProvider):
             secs = self.page.query_selector_all(self.selectors["model_response"])
             if not secs:
                 return None
-            target, best = secs[0], -1
-            for s in secs:
-                try:
-                    L = s.evaluate("e => e.innerText.length")
-                except Exception:
-                    L = 0
-                if L > best:
-                    best, target = L, s
+            target = secs[-1]  # the newest reply
             target.scroll_into_view_if_needed(timeout=5000)
-            target.hover(timeout=5000)
-            time.sleep(0.6)
-            btn = self.page.query_selector('button[aria-label="Copy response"]')
-            if not btn:
+
+            # The toolbar (with Copy response) lags the settled state.
+            # Poll for THIS section's button before touching the clipboard.
+            btn = None
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    target.hover(timeout=3000)
+                except Exception:
+                    pass
+                btn = target.query_selector('button[aria-label="Copy response"]')
+                if btn is not None:
+                    break
+                time.sleep(0.5)
+            if btn is None:
                 return None
+
             try:
                 btn.click(timeout=4000, force=True)
             except Exception:
+                # JS click on the LAST copy button as a last resort.
                 self.page.evaluate(
-                    '() => { const b=[...document.querySelectorAll('
+                    '() => { const s=[...document.querySelectorAll('
+                    '\'section[data-test-id="model-response"]\')].pop(); '
+                    'if (!s) return; const b=[...s.querySelectorAll('
                     '\'button[aria-label="Copy response"]\')].pop(); '
                     'if (b) b.click(); }')
-            for _ in range(10):
+
+            for _ in range(12):
                 time.sleep(0.5)
                 try:
                     txt = self.page.evaluate(
