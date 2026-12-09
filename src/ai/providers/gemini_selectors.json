@@ -1,15 +1,13 @@
 {
   "base_url": "https://gemini.google.com/app",
-  "textarea": "rich-textarea .ql-editor",
-  "send_button": "gem-icon-button.send-button.has-input",
-  "stop_button": "gem-icon-button.send-button.stop",
-  "assistant_container": "message-content",
-  "thinking_block": "model-thoughts",
-  "code_block": "code-block",
-  "conversation": ".conversation-container",
-  "user_query": "user-query",
-  "copy_button": "gem-icon-button[arialabel=\"Copy\"]",
-  "file_input": "input[type='file']",
-  "title_suffix": " - Gemini",
-  "signed_in": "a[aria-label*=\"Google Account\" i], a[href*=\"accounts.google.com\"]"
+  "editor": "[contenteditable=\"true\"]",
+  "prompt_input": "div[data-test-id=\"prompt-input\"] [contenteditable=\"true\"]",
+  "send_button": "button[aria-label=\"Send message\"]",
+  "stop_button": "button[aria-label*=\"Stop\" i]",
+  "user_query": "section[data-test-id=\"user-query\"]",
+  "model_response": "section[data-test-id=\"model-response\"]",
+  "response_status_attr": "data-turn-status",
+  "status_settled": "settled",
+  "signed_in": "a[aria-label*=\"Google Account\" i], a[href*=\"accounts.google.com\"]",
+  "title_suffix": " - Gemini"
 }

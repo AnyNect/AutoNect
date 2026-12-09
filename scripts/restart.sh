@@ -45,7 +45,12 @@ sleep 2
 {
 echo "=== restart starting $(date '+%F %T') ==="
 echo "Stopping AutoNect on :$PORT..."
-pkill -f "$APPDIR/.venv/bin/AutoNect" 2>/dev/null
+# Port-scoped stop: kill ONLY the listener on THIS port. A global
+# pkill -f AutoNect matches sibling instances on other ports too, so a
+# :9000 restart would take down a running :8000 (this closed the
+# operator's own session on 2026-12-09). Scope to the port.
+_PORT_PIDS="$(lsof -t -i:$PORT -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$_PORT_PIDS" ]; then kill $_PORT_PIDS 2>/dev/null; fi
 # Kill only the Thorium bound to THIS profile (anchored so browser-profile
 # does not also match browser-profile-9000).
 if [ -n "$PROFILE" ]; then

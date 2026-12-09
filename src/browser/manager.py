@@ -20,6 +20,54 @@ def _is_deepseek_url(url):
         return False
 
 
+def _profile_dir():
+    return (os.environ.get("AUTONECT_PROFILE")
+            or config.get("browser", "profile_path"))
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _clear_stale_singleton_lock(profile, logger=None):
+    """Chromium leaves SingletonLock as a symlink to hostname-PID.
+
+    If the owning PID is gone the lock is stale; unlink it so the next
+    launch_persistent_context does not trip on it. Returns True if a
+    stale lock was removed.
+    """
+    if not profile:
+        return False
+    lock = os.path.join(str(profile), "SingletonLock")
+    try:
+        if not os.path.islink(lock) and not os.path.exists(lock):
+            return False
+        target = os.readlink(lock) if os.path.islink(lock) else ""
+        pid = None
+        if "-" in target:
+            tail = target.rsplit("-", 1)[-1]
+            if tail.isdigit():
+                pid = int(tail)
+        if pid is not None and _pid_alive(pid):
+            return False  # a live browser still owns it
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            try:
+                os.unlink(os.path.join(str(profile), name))
+            except FileNotFoundError:
+                pass
+        if logger:
+            logger.info("Cleared stale profile lock (dead pid=%s)", pid)
+        return True
+    except Exception as e:
+        if logger:
+            logger.debug("stale lock check failed: %s", e)
+        return False
+
+
 def _goto_with_retry(page, url, attempts=4, logger=None):
     """Navigate, retrying on transient Chromium network errors.
 
@@ -159,5 +207,20 @@ class BrowserManager:
                 logger.debug("Playwright stopped")
             except Exception as e:
                 logger.warning("Playwright stop error (ignored): %s", e)
+
+        # The profile lock is released asynchronously by the Chromium
+        # process after the driver stops. An immediate relaunch on the
+        # same profile (provider swap) otherwise dies with
+        # "Connection closed while reading from the driver". Wait for
+        # the lock to clear, bounded; clear it if its owner is dead.
+        profile = _profile_dir()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if _clear_stale_singleton_lock(profile, logger):
+                break
+            lock = os.path.join(str(profile), "SingletonLock") if profile else ""
+            if not lock or not os.path.exists(lock):
+                break
+            time.sleep(0.25)
 
         logger.info("Browser resources closed")
