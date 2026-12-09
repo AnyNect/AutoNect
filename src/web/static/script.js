@@ -83,6 +83,29 @@ function setSelectedProvider(name, disable) {
     el.value = name || 'deepseek';
     el.disabled = !!disable;
 }
+/* ── Provider picker modal ──────────────────────────────────────
+   newChat() and loadContextChat() prompt the user to choose DeepSeek
+   or Gemini for the new conversation before starting. Returns a Promise
+   resolving to 'deepseek' | 'gemini' | null (cancel). */
+let _providerPickResolver = null;
+
+function pickProvider() {
+    return new Promise((resolve) => {
+        const overlay = document.getElementById('provider-picker');
+        if (!overlay) { resolve(getSelectedProvider()); return; }
+        _providerPickResolver = resolve;
+        overlay.classList.add('active');
+    });
+}
+
+function resolveProviderPick(name) {
+    const overlay = document.getElementById('provider-picker');
+    if (overlay) overlay.classList.remove('active');
+    if (name) setSelectedProvider(name, false);
+    const r = _providerPickResolver; _providerPickResolver = null;
+    if (r) r(name);
+}
+
 function syncProviderBadge() {
     const badge = document.querySelector('.brand-version');
     if (!badge) return;
@@ -330,11 +353,10 @@ async function loadChat(chatId) {
 
 async function loadContextChat() {
     // Start a fresh chat and ask the SERVER to attach the read-order
-    // context files directly to DeepSeek. Previously this fetched
-    // FOR_AI.md and sent it as a message, which told the AI to run the
-    // read-order fetch loop itself (slow, and truncated). Now the files
-    // ride the attach channel and the server sends a short instruction.
-    // 2026-10-07.
+    // context files directly to the chosen provider (DeepSeek or Gemini).
+    // The provider is chosen in a picker modal first; cancel aborts.
+    const _picked = await pickProvider();
+    if (!_picked) { return; }
     const btn = document.getElementById('loadContextBtn');
     if (btn) { btn.disabled = true; }
 
@@ -393,6 +415,9 @@ async function loadContextChat() {
 }
 
 async function newChat() {
+    // Choose the provider for this new chat first; cancel aborts.
+    const _picked = await pickProvider();
+    if (!_picked) { return; }
     // Prevent spamming: if already in a new chat, do nothing
     if (currentChatId === null) {
         const welcomeBubble = chatArea.querySelector('.bubble');
