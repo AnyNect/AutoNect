@@ -282,6 +282,8 @@ async function loadChat(chatId) {
             setSelectedProvider(data.provider, true);
             syncProviderBadge();
         }
+        if (data.usage) updateUsageFooter(data.usage);
+        else updateUsageFooter(null);
         
         if (data.deepseek_url) {
             fetch('/api/browser/navigate', {
@@ -428,6 +430,7 @@ async function newChat() {
     }
 
     currentChatId = null;
+    updateUsageFooter(null);
     chatArea.innerHTML = '';
     const welcomeDiv = document.createElement('div');
     welcomeDiv.className = 'message-row assistant';
@@ -740,6 +743,7 @@ async function sendToAI(promptText) {
         logger.info('AI response received', { commands: data.commands?.length || 0 });
         removeLoading();
         addMessage('assistant', data.answer, data.thinking, data.commands, false);
+        if (data.chat_usage) updateUsageFooter(data.chat_usage);
         if (data.session_id) {
             currentChatId = data.session_id;
         }
@@ -1022,6 +1026,51 @@ function renderQueue() {
 /* ═══════════════════════════════════════════════════════════════
    Chat messages
    ═══════════════════════════════════════════════════════════════ */
+/* ── Token / cost usage footer ───────────────────────────────
+   Shows cumulative tokens (input/output/thinking) and the estimated
+   API-equivalent cost for the current chat, in place of the old
+   disclaimer text. Data comes from the server's chat_usage block
+   (summed per chat in the DB). */
+let _lastChatUsage = null;
+
+function _fmtTokens(n) {
+    n = n || 0;
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+    return String(n);
+}
+function _fmtCost(usd) {
+    usd = usd || 0;
+    if (usd === 0) return '$0.00';
+    if (usd < 0.01) return '$' + usd.toFixed(4);
+    return '$' + usd.toFixed(2);
+}
+
+function updateUsageFooter(usage) {
+    const el = document.getElementById('usage-footer');
+    if (!el) return;
+    if (usage === null) {          // new chat -> reset to disclaimer
+        _lastChatUsage = null;
+        el.textContent = 'AutoNect can make mistakes. Verify important info.';
+        el.classList.remove('has-usage');
+        return;
+    }
+    if (!usage) return;
+    _lastChatUsage = usage;
+    const ti = usage.tokens_input || 0;
+    const to = usage.tokens_output || 0;
+    const th = usage.tokens_thinking || 0;
+    const cost = usage.cost_usd || 0;
+    const model = usage.model || (usage.provider === 'gemini' ? 'gemini' : 'deepseek');
+    el.classList.add('has-usage');
+    el.innerHTML =
+        'Tokens&nbsp; <b>' + _fmtTokens(ti) + '</b> in &middot; ' +
+        '<b>' + _fmtTokens(to) + '</b> out' +
+        (th ? ' <span class="usage-think">(' + _fmtTokens(th) + ' thinking)</span>' : '') +
+        ' &nbsp;|&nbsp; est. cost at API rates <b>' + _fmtCost(cost) + '</b>' +
+        ' <span class="usage-model">(' + model + ')</span>';
+}
+
 function addMessage(role, content, thinking = '', commands = [], historical = false, parent = null, noScroll = false) {
     const row = document.createElement('div');
     row.className = `message-row ${role}`;

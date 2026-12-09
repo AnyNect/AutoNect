@@ -26,7 +26,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.ai.providers.deepseek import DeepSeekProvider
 from src.ai.providers.gemini import GeminiProvider
-from src.database import get_chat_provider
+from src.database import get_chat_provider, get_chat_usage
+from src.text.pricing import usage_for as _usage_for
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
 from src.skills import queue_runner as _queue_runner
@@ -450,6 +451,8 @@ class ChatResponse(BaseModel):
     answer: str
     commands: list[dict] = []
     session_id: str
+    usage: dict | None = None
+    chat_usage: dict | None = None
 
 
 class AIFeedbackRequest(BaseModel):
@@ -467,6 +470,8 @@ class AIFeedbackResponse(BaseModel):
     thinking: str
     answer: str
     commands: list[dict] = []
+    usage: dict | None = None
+    chat_usage: dict | None = None
 
 
 class OpenTerminalRequest(BaseModel):
@@ -879,15 +884,21 @@ async def chat(request: ChatRequest):
         upsert_chat(request.session_id, deepseek_url, chat_name,
                     provider=chat_provider if is_new_chat else None)
 
+        usage = _usage_for(request.prompt, answer, thinking or "", chat_provider)
         add_message(request.session_id, "user", request.prompt)
-        add_message(request.session_id, "assistant", answer, thinking, commands)
+        add_message(request.session_id, "assistant", answer, thinking, commands, usage=usage)
+        chat_usage = get_chat_usage(request.session_id)
 
-        logger.info("Chat completed for session %s, commands=%d", request.session_id, len(commands))
+        logger.info("Chat completed for session %s, commands=%d, tokens=%d/%d",
+                    request.session_id, len(commands),
+                    usage["tokens_input"], usage["tokens_output"])
         return ChatResponse(
             thinking=thinking,
             answer=answer,
             commands=commands,
-            session_id=request.session_id
+            session_id=request.session_id,
+            usage=usage,
+            chat_usage=chat_usage,
         )
     except Exception as e:
         logger.exception("Error during chat processing for session %s", request.session_id)
@@ -1098,15 +1109,27 @@ async def ai_feedback(request: AIFeedbackRequest):
         ai_response = await loop.run_in_executor(_provider_executor, send_wrapped_and_get)
         thinking, answer, commands = _extract_response(ai_response)
 
+        _fb_provider = "deepseek"
+        try:
+            if request.chat_id:
+                _fb_provider = get_chat_provider(request.chat_id)
+        except Exception:
+            pass
+        usage = _usage_for(request.command or "", answer, thinking or "", _fb_provider)
+        chat_usage = None
         if request.chat_id:
-            add_message(request.chat_id, "assistant", answer, thinking, commands)
-            logger.info("Stored feedback response for chat %s", request.chat_id)
+            add_message(request.chat_id, "assistant", answer, thinking, commands, usage=usage)
+            chat_usage = get_chat_usage(request.chat_id)
+            logger.info("Stored feedback response for chat %s (tokens %d/%d)",
+                        request.chat_id, usage["tokens_input"], usage["tokens_output"])
 
         logger.info("AI feedback processed, commands=%d", len(commands))
         return AIFeedbackResponse(
             thinking=thinking,
             answer=answer,
             commands=commands,
+            usage=usage,
+            chat_usage=chat_usage,
         )
     except Exception as e:
         logger.exception("Error during AI feedback processing")
@@ -1371,6 +1394,7 @@ async def get_chat_history(chat_id: str):
     chat = get_chat(chat_id)
     if not chat:
         return JSONResponse(status_code=404, content={"error": "Chat not found"})
+    chat["usage"] = get_chat_usage(chat_id)
     return JSONResponse(content=chat)
 
 

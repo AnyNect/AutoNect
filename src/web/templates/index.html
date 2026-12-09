@@ -535,6 +535,24 @@
             cursor: pointer; font-size: 13px; padding: 6px 12px;
         }
         .provider-pick-cancel:hover { color: var(--text-primary, #ececec); }
+
+        #usage-footer.has-usage {
+            color: var(--text-secondary, #b4b4b4);
+            font-size: 11.5px;
+            letter-spacing: 0.01em;
+        }
+        #usage-footer.has-usage b { color: var(--text-primary, #ececec); font-weight: 600; }
+        #usage-footer .usage-think { color: var(--text-muted, #9aa0a6); }
+        #usage-footer .usage-model { color: var(--text-muted, #9aa0a6); font-style: italic; }
+
+        #usage-footer.has-usage {
+            color: var(--text-secondary, #b4b4b4);
+            font-size: 11.5px;
+            letter-spacing: 0.01em;
+        }
+        #usage-footer.has-usage b { color: var(--text-primary, #ececec); font-weight: 600; }
+        #usage-footer .usage-think { color: var(--text-muted, #9aa0a6); }
+        #usage-footer .usage-model { color: var(--text-muted, #9aa0a6); font-style: italic; }
 </style>
             <g transform="translate(4,4)">
             <rect class="glow-layer" x="0" y="0" width="40" height="40" rx="20" fill="#10B981" filter="url(#autonect-glow)" />
@@ -680,7 +698,7 @@
                         </div>
                     </div>
                 </div>
-                <div class="footer-note">AutoNect can make mistakes. Verify important info.</div>
+                <div class="footer-note" id="usage-footer">AutoNect can make mistakes. Verify important info.</div>
             </div>
         </div>
     </div>
@@ -688,7 +706,7 @@
 
 <script src="/static/skill_split.js?v=1"></script>
     <script src="/static/restart_report.js"></script>
-    <script src="/static/script.js?v=62"></script>
+    <script src="/static/script.js?v=63"></script>
 
 <!-- Terminal Modal -->
 <div class="terminal-modal-overlay" id="terminal-modal">

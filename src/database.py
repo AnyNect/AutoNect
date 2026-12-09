@@ -48,6 +48,20 @@ def _init_db(conn):
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    # Token/cost usage per assistant message (2026-12-09). Nullable so
+    # old rows and user rows simply have no usage attached.
+    for col, decl in (
+        ("tokens_input", "INTEGER"),
+        ("tokens_output", "INTEGER"),
+        ("tokens_thinking", "INTEGER"),
+        ("cost_usd", "REAL"),
+        ("usage_provider", "TEXT"),
+        ("usage_model", "TEXT"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+        except sqlite3.OperationalError:
+            pass  # already present
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at)")
     conn.commit()
@@ -195,13 +209,47 @@ def delete_chat(chat_id: str):
 
 # ── Messages ──
 
-def add_message(chat_id: str, role: str, content: str, thinking: Optional[str] = None, commands: Optional[List[Dict]] = None):
+def add_message(chat_id: str, role: str, content: str, thinking: Optional[str] = None, commands: Optional[List[Dict]] = None, usage: Optional[Dict] = None):
     conn = get_db()
     commands_json = json.dumps(commands) if commands else None
     conn.execute(
-        "INSERT INTO messages (chat_id, role, content, thinking, commands_json) VALUES (?, ?, ?, ?, ?)",
-        (chat_id, role, content, thinking, commands_json)
+        "INSERT INTO messages (chat_id, role, content, thinking, commands_json, "
+        "tokens_input, tokens_output, tokens_thinking, cost_usd, usage_provider, usage_model) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            chat_id, role, content, thinking, commands_json,
+            (usage or {}).get("tokens_input"),
+            (usage or {}).get("tokens_output"),
+            (usage or {}).get("tokens_thinking"),
+            (usage or {}).get("cost_usd"),
+            (usage or {}).get("provider"),
+            (usage or {}).get("model"),
+        )
     )
     conn.execute("UPDATE chats SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (chat_id,))
     conn.commit()
     conn.close()
+
+
+def get_chat_usage(chat_id: str) -> Dict:
+    """Sum token/cost usage across a chat's assistant messages."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT COALESCE(SUM(tokens_input),0) AS ti, "
+        "COALESCE(SUM(tokens_output),0) AS to_, "
+        "COALESCE(SUM(tokens_thinking),0) AS th, "
+        "COALESCE(SUM(cost_usd),0) AS cost, "
+        "(SELECT usage_provider FROM messages WHERE chat_id=? AND usage_provider IS NOT NULL ORDER BY id DESC LIMIT 1) AS provider, "
+        "(SELECT usage_model FROM messages WHERE chat_id=? AND usage_model IS NOT NULL ORDER BY id DESC LIMIT 1) AS model "
+        "FROM messages WHERE chat_id=?",
+        (chat_id, chat_id, chat_id),
+    ).fetchone()
+    conn.close()
+    return {
+        "tokens_input": row["ti"],
+        "tokens_output": row["to_"],
+        "tokens_thinking": row["th"],
+        "cost_usd": round(row["cost"], 6),
+        "provider": row["provider"],
+        "model": row["model"],
+    }
