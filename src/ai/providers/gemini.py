@@ -214,6 +214,18 @@ class GeminiProvider(AIProvider):
                 "gemini.google.com and sign in, then reconnect."
             )
 
+        # Grant clipboard perms so the "Copy response" button's output
+        # can be read back directly -- Gemini's own rendered markdown,
+        # more faithful than reconstructing from HTML.
+        try:
+            ctx = getattr(self.browser, "context", None)
+            if ctx is not None:
+                ctx.grant_permissions(
+                    ["clipboard-read", "clipboard-write"],
+                    origin="https://gemini.google.com")
+        except Exception as e:
+            logger.debug("clipboard permission grant failed: %s", e)
+
         self.observer = DOMObserver(self.page)
         self.observer.start()
         logger.info("Gemini connected successfully")
@@ -318,9 +330,66 @@ class GeminiProvider(AIProvider):
 
     # ── extract ──────────────────────────────────────────────────
 
+    def _copy_last_response(self):
+        """Use Gemini's own "Copy response" button to get the exact
+        rendered markdown (fences + indentation intact).
+
+        Requires a TRUSTED click (Playwright, force=True -- the section
+        overlays the button) after hovering to reveal the toolbar, plus
+        granted clipboard-read. Returns copied markdown or None.
+        """
+        try:
+            try:
+                self.page.evaluate("() => navigator.clipboard.writeText('')")
+            except Exception:
+                pass
+            secs = self.page.query_selector_all(self.selectors["model_response"])
+            if not secs:
+                return None
+            target, best = secs[0], -1
+            for s in secs:
+                try:
+                    L = s.evaluate("e => e.innerText.length")
+                except Exception:
+                    L = 0
+                if L > best:
+                    best, target = L, s
+            target.scroll_into_view_if_needed(timeout=5000)
+            target.hover(timeout=5000)
+            time.sleep(0.6)
+            btn = self.page.query_selector('button[aria-label="Copy response"]')
+            if not btn:
+                return None
+            try:
+                btn.click(timeout=4000, force=True)
+            except Exception:
+                self.page.evaluate(
+                    '() => { const b=[...document.querySelectorAll('
+                    '\'button[aria-label="Copy response"]\')].pop(); '
+                    'if (b) b.click(); }')
+            for _ in range(10):
+                time.sleep(0.5)
+                try:
+                    txt = self.page.evaluate(
+                        "async () => { try { return await navigator.clipboard.readText(); } "
+                        "catch (e) { return ''; } }")
+                except Exception:
+                    txt = ""
+                if txt and txt.strip():
+                    return txt
+            return None
+        except Exception as e:
+            logger.debug("copy-response path failed: %s", e)
+            return None
+
     def get_response(self):
         self._wait_for_response()
         logger.info("Extracting Gemini response...")
+        copied = self._copy_last_response()
+        if copied:
+            logger.info("Gemini extraction via copy button (%d chars)", len(copied))
+            return {"thinking": "", "answer": copied.strip(), "commands": []}
+        logger.info("copy button unavailable; falling back to HTML extraction")
         try:
             data = self.page.evaluate(
                 _EXTRACT_JS.replace("__SEL__", json.dumps(self.selectors["model_response"])))
