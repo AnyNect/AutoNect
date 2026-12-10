@@ -37,6 +37,8 @@ AutoNect lets you talk to AI providers (starting with DeepSeek) through browser 
 | **⚡ Auto‑Allow Mode** | When enabled, commands are automatically approved (after a countdown) and queued for sequential execution – no manual clicks needed. |
 | **🖥️ Native Terminal** | "Open Terminal" button launches your preferred terminal emulator (configurable) and keeps it open after command completion. |
 | **💾 Chat History** | Persistent conversations stored in a local SQLite database. Sidebar with rename, pin, and delete. DeepSeek sessions are re‑navigated automatically when you open an old chat. |
+| **🔀 Provider Choice** | Pick the provider (DeepSeek or Gemini) on **New Chat** and **Load Context**. A chat is locked to the provider it was created with. Gemini output is read from the live DOM (verbatim, so fences/indentation survive); the OS clipboard is never touched. |
+| **🧮 Usage & Cost Counter** | Live token and API-equivalent cost in the footer, plus a per-chat `N tok · $x` line in the sidebar. Input is priced as the cumulative conversation, and command outputs / attached files are counted via `context_events`. See Usage & Cost below. |
 | **🧩 Skill System** | Tag-based skills inside the reply: `<command>`, `<attach>`, `<kaggle>`, `<research>`. Attach rides the feedback channel, so the AI sends files to itself. |
 | **🔎 Deep-Research Engine** | Local research: SearXNG search, trafilatura fetch, multilingual MiniLM embed + cross-encoder rerank, sqlite-vec + FTS5 index. Returns a cited evidence bundle, no cloud. |
 | **🚀 Remote GPU Training** | A `kaggle` skill drives the Kaggle CLI: push a kernel, poll it, fetch the output. Queue it with `queuekaggle` and the result returns on its own. |
@@ -378,6 +380,31 @@ python -m src.security.test_guard_strict
 
 ---
 
+## 🔁 Restarting & Stopping
+
+Use the scripts - not `pkill -f AutoNect`, which kills sibling instances.
+
+```bash
+# Restart on a port (detached; writes a status report)
+AUTONECT_PORT=8000 ./scripts/restart.sh
+
+# Read the last report
+cat ~/.local/state/autonect/restart-status.txt
+
+# Stop everything (all instances + their Thorium + stale profile locks)
+./scripts/stop.sh
+
+# Scope a stop to one port/profile
+./scripts/stop.sh --port 8000 --profile ~/.autonect/browser-profile
+```
+
+- **HTTP by default.** TLS is opt-in via `AUTONECT_SSL=1` and a cert pair in `certs/`; a leftover cert never flips the scheme silently.
+- `stop.sh` escalates TERM to KILL, verifies the port is free, and clears stale `SingletonLock` files only when no live owner remains.
+- Prefer the desktop **Restart AutoNect** / **Kill All AutoNect** launchers so a restart never runs from inside the chat it hosts.
+- Logs/status live in `~/.local/state/autonect/` (survive reboots; `/tmp` does not).
+
+---
+
 ## 🖥️ Web UI Details
 
 ### Chat Interface
@@ -417,6 +444,19 @@ When the **Auto‑Allow** toggle is activated:
 - `warn` commands show a 5‑second countdown, then auto‑approve and queue.
 - `deny` commands show a 5‑second countdown, then auto‑decline.
 - All approved commands run **sequentially** – the next command waits for the previous one to finish.
+
+---
+
+### Usage & Cost
+
+AutoNect never calls a paid API, but shows what the conversation **would** cost at the provider's published rate.
+
+- **Footer** - cumulative tokens (input/output/thinking) and estimated cost for the current chat.
+- **Sidebar** - a compact `N tok . $x` line per chat.
+- **Input is cumulative.** The API bills the whole history every turn, so a turn's cost is driven by re-sent context, not the last message.
+- **Command outputs count.** Outputs and attached files are recorded by size in `context_events` and charged to every later turn.
+- Pricing is **estimated** from character counts; the provider's own counter is the only exact source.
+- History is backfilled on boot (`backfill_usage`) by replaying each chat cumulatively.
 
 ---
 
