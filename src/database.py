@@ -153,53 +153,6 @@ def get_chat_list():
     conn.close()
     return [dict(row) for row in rows]
 
-def backfill_usage() -> int:
-    """Compute usage for historical assistant messages that lack it.
-
-    For every assistant row with cost_usd IS NULL, pair it with the most
-    recent PRECEDING user message in the same chat as the prompt, and
-    estimate tokens/cost with the chat's provider. Idempotent: re-running
-    only touches still-null rows. Returns the number of rows updated.
-    """
-    try:
-        from src.text.pricing import usage_for
-    except Exception:
-        return 0
-    conn = get_db()
-    provider_by_chat = {
-        r["id"]: (r["provider"] or "deepseek")
-        for r in conn.execute("SELECT id, COALESCE(provider,'deepseek') AS provider FROM chats")
-    }
-    rows = conn.execute(
-        "SELECT id, chat_id, role, content, thinking FROM messages ORDER BY chat_id, id"
-    ).fetchall()
-    last_user = {}
-    updates = []
-    for r in rows:
-        cid = r["chat_id"]
-        if r["role"] == "user":
-            last_user[cid] = r["content"] or ""
-        elif r["role"] == "assistant":
-            usage = conn.execute(
-                "SELECT cost_usd FROM messages WHERE id = ?", (r["id"],)
-            ).fetchone()
-            if usage and usage["cost_usd"] is not None:
-                continue
-            prov = provider_by_chat.get(cid, "deepseek")
-            u = usage_for(last_user.get(cid, ""), r["content"] or "", r["thinking"] or "", prov)
-            updates.append((u["tokens_input"], u["tokens_output"], u["tokens_thinking"],
-                            u["cost_usd"], u["provider"], u["model"], r["id"]))
-    if updates:
-        conn.executemany(
-            "UPDATE messages SET tokens_input=?, tokens_output=?, tokens_thinking=?, "
-            "cost_usd=?, usage_provider=?, usage_model=? WHERE id=?",
-            updates,
-        )
-        conn.commit()
-    conn.close()
-    return len(updates)
-
-
 def get_chat(chat_id: str):
     conn = get_db()
     cur = conn.cursor()
@@ -212,6 +165,78 @@ def get_chat(chat_id: str):
     messages = [dict(row) for row in cur.fetchall()]
     conn.close()
     return {**dict(chat), "messages": messages}
+
+
+def backfill_usage() -> int:
+    """Recompute token/cost for EVERY assistant message by replaying each
+    chat cumulatively (2026-12-10 fix).
+
+    The old version paired each reply with one preceding user message and
+    priced the input as that single message -- under-reporting long chats
+    by orders of magnitude (a 400-turn session reported ~320 tok in). The
+    API bills the whole conversation every turn, so input = cumulative
+    characters already in the chat, output = reply + thinking. Prior
+    thinking is NOT re-sent (no `tools` on the web path).
+
+    Idempotent and full-recompute: always writes fresh values, so running
+    it repeatedly converges. Returns the number of rows updated.
+    """
+    try:
+        from src.text.pricing import usage_for
+    except Exception:
+        return 0
+    conn = get_db()
+    provider_by_chat = {
+        r["id"]: (r["provider"] or "deepseek")
+        for r in conn.execute("SELECT id, COALESCE(provider,'deepseek') AS provider FROM chats")
+    }
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    think = "thinking" if "thinking" in cols else "NULL"
+    rows = conn.execute(
+        f"SELECT id, chat_id, role, content, {think} AS thinking, created_at "
+        "FROM messages ORDER BY chat_id, id"
+    ).fetchall()
+    ctx = {}
+    updates = []
+    for r in rows:
+        cid = r["chat_id"]
+        c = r["content"] or ""
+        if r["role"] == "user":
+            ctx[cid] = ctx.get(cid, 0) + len(c)
+        elif r["role"] == "assistant":
+            t = (r["thinking"] or "") if "thinking" in cols else ""
+            prov = provider_by_chat.get(cid, "deepseek")
+            u = usage_for("", c, t, prov, prior_chars=ctx.get(cid, 0))
+            updates.append((u["tokens_input"], u["tokens_output"], u["tokens_thinking"],
+                            u["cost_usd"], u["provider"], u["model"], r["id"]))
+            ctx[cid] = ctx.get(cid, 0) + len(c)   # reply joins context; thinking does not
+    if updates:
+        conn.executemany(
+            "UPDATE messages SET tokens_input=?, tokens_output=?, tokens_thinking=?, "
+            "cost_usd=?, usage_provider=?, usage_model=? WHERE id=?",
+            updates,
+        )
+        conn.commit()
+    conn.close()
+    return len(updates)
+
+
+def chat_context_chars(chat_id: str) -> int:
+    """Total characters already stored in a chat, EXCLUDING thinking.
+
+    This is what a fresh API turn re-sends as context: user text, command
+    outputs / attached files (stored as user messages), and prior replies.
+    Prior thinking is not re-sent (no `tools` on the web path). Used to
+    price the cumulative input of the next turn (2026-12-10 fix).
+    """
+    conn = get_db()
+    row = conn.execute(
+        "SELECT COALESCE(SUM(LENGTH(content)),0) AS n FROM messages WHERE chat_id = ?",
+        (chat_id,),
+    ).fetchone()
+    conn.close()
+    return int(row["n"] or 0)
+
 
 def get_chat_provider(chat_id: str) -> str:
     """The provider a chat is locked to. Defaults to deepseek."""

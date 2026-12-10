@@ -26,7 +26,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.ai.providers.deepseek import DeepSeekProvider
 from src.ai.providers.gemini import GeminiProvider
-from src.database import get_chat_provider, get_chat_usage, backfill_usage
+from src.database import get_chat_provider, get_chat_usage, backfill_usage, chat_context_chars
 from src.text.pricing import usage_for as _usage_for
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
@@ -893,7 +893,9 @@ async def chat(request: ChatRequest):
         upsert_chat(request.session_id, deepseek_url, chat_name,
                     provider=chat_provider if is_new_chat else None)
 
-        usage = _usage_for(request.prompt, answer, thinking or "", chat_provider)
+        _prior = chat_context_chars(request.session_id)
+        usage = _usage_for(request.prompt, answer, thinking or "", chat_provider,
+                           prior_chars=_prior)
         add_message(request.session_id, "user", request.prompt)
         add_message(request.session_id, "assistant", answer, thinking, commands, usage=usage)
         chat_usage = get_chat_usage(request.session_id)
@@ -1124,7 +1126,9 @@ async def ai_feedback(request: AIFeedbackRequest):
                 _fb_provider = get_chat_provider(request.chat_id)
         except Exception:
             pass
-        usage = _usage_for(request.command or "", answer, thinking or "", _fb_provider)
+        _prior = chat_context_chars(request.chat_id) if request.chat_id else 0
+        usage = _usage_for(request.command or "", answer, thinking or "", _fb_provider,
+                           prior_chars=_prior)
         chat_usage = None
         if request.chat_id:
             add_message(request.chat_id, "assistant", answer, thinking, commands, usage=usage)

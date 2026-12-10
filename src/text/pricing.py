@@ -59,14 +59,26 @@ def cost_usd(tokens_input, tokens_output, provider="deepseek", now=None):
     return tokens_input / 1e6 * ip + tokens_output / 1e6 * op
 
 
-def usage_for(prompt_text, answer_text, thinking_text="", provider="deepseek", now=None):
+def usage_for(prompt_text, answer_text, thinking_text="", provider="deepseek",
+              now=None, prior_chars=0):
     """Return token counts + estimated cost for one exchange.
 
-    tokens_output INCLUDES thinking (both providers bill thinking as
-    output). tokens_thinking is the thinking subset, for display only.
+    The API bills the WHOLE conversation on every turn, so tokens_input
+    is the cumulative context, not one message. prior_chars is the total
+    character length of every message already in the chat (user text,
+    command outputs, file attachments, prior replies). Without it a long
+    session is under-billed by orders of magnitude (2026-12-10).
+
+    Prior *thinking* is NOT re-sent: DeepSeek web sends no `tools`
+    parameter, so reasoning_content from earlier turns is not
+    concatenated (DEEPSEEK.md). Current-turn thinking still counts as
+    OUTPUT, and is included in tokens_output below.
+
+    tokens_thinking is the thinking subset, for display only.
     """
     provider = (provider or "deepseek").lower()
-    ti = estimate_tokens(prompt_text, provider)
+    ratio = PRICING.get(provider, PRICING["deepseek"])["chars_to_tokens"]
+    ti = int(round((prior_chars + len(prompt_text or "")) * ratio))
     th = estimate_tokens(thinking_text, provider)
     ans = estimate_tokens(answer_text, provider)
     to = ans + th
