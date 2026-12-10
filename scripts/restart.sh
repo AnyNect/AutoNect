@@ -15,9 +15,9 @@ APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${AUTONECT_PORT:-8000}"
 HOST="${AUTONECT_HOST:-0.0.0.0}"
 PROFILE="${AUTONECT_PROFILE:-$HOME/.autonect/browser-profile}"
-LOG="${AUTONECT_LIVE_LOG:-/tmp/autonect-live.log}"
-RESTART_LOG="${AUTONECT_RESTART_LOG:-/tmp/autonect-restart.log}"
-STATUS="${AUTONECT_STATUS:-/tmp/autonect-restart-status.txt}"
+LOG="${AUTONECT_LIVE_LOG:-$HOME/.local/state/autonect/live.log}"
+RESTART_LOG="${AUTONECT_RESTART_LOG:-$HOME/.local/state/autonect/restart.log}"
+STATUS="${AUTONECT_STATUS:-$HOME/.local/state/autonect/restart-status.txt}"
 BIN="$APPDIR/.venv/bin/AutoNect"
 
 SCHEME="http"; CERT_ARGS=()
@@ -45,24 +45,16 @@ sleep 2
 {
 echo "=== restart starting $(date '+%F %T') ==="
 echo "Stopping AutoNect on :$PORT..."
-# Port-scoped stop: kill ONLY the listener on THIS port. A global
-# pkill -f AutoNect matches sibling instances on other ports too, so a
-# :9000 restart would take down a running :8000 (this closed the
-# operator's own session on 2026-12-09). Scope to the port.
-_PORT_PIDS="$(lsof -t -i:$PORT -sTCP:LISTEN 2>/dev/null || true)"
-if [ -n "$_PORT_PIDS" ]; then kill $_PORT_PIDS 2>/dev/null; fi
-# Kill only the Thorium bound to THIS profile (anchored so browser-profile
-# does not also match browser-profile-9000).
-if [ -n "$PROFILE" ]; then
-    pkill -f -- "--user-data-dir=${PROFILE}( |$)" 2>/dev/null
+# Port-scoped stop via the shared stop.sh. Kills only THIS port's
+# listener and THIS profile's Thorium, escalates TERM -> KILL, VERIFIES
+# the port is free, and clears stale SingletonLock files. That last part
+# is the 2026-12-10 fix: a killed Thorium leaves its profile lock behind,
+# the new browser cannot take the profile, "provider connected" never
+# prints, and every restart reported FAILED while the server was up.
+if ! "$APPDIR/scripts/stop.sh" --quiet --port "$PORT" ${PROFILE:+--profile "$PROFILE"}; then
+    echo "stop.sh could not free port $PORT; aborting restart."
+    exit 1
 fi
-for _ in $(seq 1 20); do
-    lsof -i :$PORT -sTCP:LISTEN >/dev/null 2>&1 || break
-    sleep 0.5
-done
-LEFT="$(lsof -t -i:$PORT 2>/dev/null || true)"
-if [ -n "$LEFT" ]; then kill -9 $LEFT 2>/dev/null; sleep 1; fi
-sleep 1
 echo "Starting AutoNect..."
 cd "$APPDIR" || { echo "cd failed"; exit 1; }
 if [ -n "$PROFILE" ]; then
@@ -87,9 +79,17 @@ UP=0
 # grep -m1 -q returns on the first match; timeout bounds the wait.
 # No sleep-poll.
 if timeout 120 stdbuf -oL -eL tail -n +1 -F "$LOG" 2>/dev/null | grep -m1 -qiE "(deepseek|gemini) provider connected"; then
-    UP=1
+    UP=1; READY_KIND="event: provider connected"
 else
-    UP=0
+    UP=0; READY_KIND="not ready within the wait window"
+fi
+# Fallback: a server that answers HTTP is UP even if the provider event
+# never printed (e.g. a login screen). A healthy server must never be
+# reported FAILED.
+if [ "$UP" != 1 ]; then
+    if $CURL "$SCHEME://127.0.0.1:$PORT/" 2>/dev/null | grep -q "<title>"; then
+        UP=1; READY_KIND="http: server answers but provider event missing"
+    fi
 fi
 
 PID="$(lsof -t -i:$PORT 2>/dev/null | head -n1)"
@@ -98,7 +98,7 @@ GIT="$(git -C "$APPDIR" log --oneline -1 2>/dev/null)"
 
 {
 echo "=== AutoNect restart report $(date '+%F %T') ==="
-if [ "$UP" = 1 ]; then echo "RESULT: UP (event: DeepSeek connected)"; else echo "RESULT: FAILED - not ready within the wait window"; fi
+if [ "$UP" = 1 ]; then echo "RESULT: UP (${READY_KIND})"; else echo "RESULT: FAILED - ${READY_KIND}"; fi
 echo "PORT:   $PORT"
 echo "URL:    $SCHEME://127.0.0.1:$PORT"
 echo "PID:    ${PID:-none}"
