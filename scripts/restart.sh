@@ -20,8 +20,12 @@ RESTART_LOG="${AUTONECT_RESTART_LOG:-$HOME/.local/state/autonect/restart.log}"
 STATUS="${AUTONECT_STATUS:-$HOME/.local/state/autonect/restart-status.txt}"
 BIN="$APPDIR/.venv/bin/AutoNect"
 
+# Scheme: HTTP by default. TLS is OPT-IN via AUTONECT_SSL=1. A leftover
+# cert pair used to flip every restart to HTTPS while the user opened
+# http://...:8000 and saw no UI (2026-12-10). Never change the scheme
+# behind the operator's back.
 SCHEME="http"; CERT_ARGS=()
-if [ -f "$APPDIR/certs/autonect-cert.pem" ] && [ -f "$APPDIR/certs/autonect-key.pem" ]; then
+if [ "${AUTONECT_SSL:-0}" = "1" ] && [ -f "$APPDIR/certs/autonect-cert.pem" ] && [ -f "$APPDIR/certs/autonect-key.pem" ]; then
     SCHEME="https"
     CERT_ARGS=(--ssl-certfile "$APPDIR/certs/autonect-cert.pem" --ssl-keyfile "$APPDIR/certs/autonect-key.pem")
 fi
@@ -83,13 +87,18 @@ if timeout 120 stdbuf -oL -eL tail -n +1 -F "$LOG" 2>/dev/null | grep -m1 -qiE "
 else
     UP=0; READY_KIND="not ready within the wait window"
 fi
-# Fallback: a server that answers HTTP is UP even if the provider event
-# never printed (e.g. a login screen). A healthy server must never be
-# reported FAILED.
+# Fallback: a server that answers on EITHER scheme is UP even if the
+# provider event never printed (e.g. a login screen). Probe both and
+# report the scheme that actually answered, so the operator is never
+# told https when the server is http (or vice versa).
 if [ "$UP" != 1 ]; then
-    if $CURL "$SCHEME://127.0.0.1:$PORT/" 2>/dev/null | grep -q "<title>"; then
-        UP=1; READY_KIND="http: server answers but provider event missing"
-    fi
+    for _s in "$SCHEME" http https; do
+        if $CURL "$_s://127.0.0.1:$PORT/" 2>/dev/null | grep -q "<title>"; then
+            SCHEME="$_s"; UP=1
+            READY_KIND="probe: server answers on $_s (provider event missing)"
+            break
+        fi
+    done
 fi
 
 PID="$(lsof -t -i:$PORT 2>/dev/null | head -n1)"
