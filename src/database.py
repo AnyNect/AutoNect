@@ -62,6 +62,20 @@ def _init_db(conn):
             conn.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
         except sqlite3.OperationalError:
             pass  # already present
+    # Text sent to the provider that is NOT stored as a message
+    # (command outputs, attached files). The conversation the model sees
+    # includes these on every later turn, so the usage counter must know
+    # their size (2026-12-10).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS context_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+            source TEXT,
+            chars INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ctx_chat ON context_events(chat_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at)")
     conn.commit()
@@ -193,23 +207,44 @@ def backfill_usage() -> int:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
     think = "thinking" if "thinking" in cols else "NULL"
     rows = conn.execute(
-        f"SELECT id, chat_id, role, content, {think} AS thinking, created_at "
-        "FROM messages ORDER BY chat_id, id"
+        f"SELECT id, chat_id, role, content, {think} AS thinking, created_at, "
+        "'msg' AS kind FROM messages ORDER BY chat_id, id"
     ).fetchall()
+    try:
+        events = conn.execute(
+            "SELECT chat_id, chars, created_at, 'evt' AS kind "
+            "FROM context_events ORDER BY chat_id, id"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        events = []
+    # Interleave messages and context events by timestamp so injected
+    # output (command / file) is charged to every later turn, exactly as
+    # the live path does (2026-12-10).
+    combined = {}
+    for r in rows:
+        combined.setdefault(r["chat_id"], []).append(
+            (r["created_at"] or "", 0, "msg", r))
+    for e in events:
+        combined.setdefault(e["chat_id"], []).append(
+            (e["created_at"] or "", 1, "evt", e))
     ctx = {}
     updates = []
-    for r in rows:
-        cid = r["chat_id"]
-        c = r["content"] or ""
-        if r["role"] == "user":
-            ctx[cid] = ctx.get(cid, 0) + len(c)
-        elif r["role"] == "assistant":
-            t = (r["thinking"] or "") if "thinking" in cols else ""
-            prov = provider_by_chat.get(cid, "deepseek")
-            u = usage_for("", c, t, prov, prior_chars=ctx.get(cid, 0))
-            updates.append((u["tokens_input"], u["tokens_output"], u["tokens_thinking"],
-                            u["cost_usd"], u["provider"], u["model"], r["id"]))
-            ctx[cid] = ctx.get(cid, 0) + len(c)   # reply joins context; thinking does not
+    for cid, items in combined.items():
+        items.sort(key=lambda x: (x[0], x[1]))
+        for _, _, kind, r in items:
+            if kind == "evt":
+                ctx[cid] = ctx.get(cid, 0) + int(r["chars"] or 0)
+                continue
+            c = r["content"] or ""
+            if r["role"] == "user":
+                ctx[cid] = ctx.get(cid, 0) + len(c)
+            elif r["role"] == "assistant":
+                t = (r["thinking"] or "") if "thinking" in cols else ""
+                prov = provider_by_chat.get(cid, "deepseek")
+                u = usage_for("", c, t, prov, prior_chars=ctx.get(cid, 0))
+                updates.append((u["tokens_input"], u["tokens_output"], u["tokens_thinking"],
+                                u["cost_usd"], u["provider"], u["model"], r["id"]))
+                ctx[cid] = ctx.get(cid, 0) + len(c)
     if updates:
         conn.executemany(
             "UPDATE messages SET tokens_input=?, tokens_output=?, tokens_thinking=?, "
@@ -219,6 +254,22 @@ def backfill_usage() -> int:
         conn.commit()
     conn.close()
     return len(updates)
+
+
+def record_context(chat_id: Optional[str], source: str, text: Optional[str]) -> None:
+    """Record text sent to the provider that is NOT stored as a message
+    (command output, attached-file body). chars only -- the body itself is
+    not duplicated here. No-op when there is no chat to attach it to.
+    """
+    if not chat_id or not text:
+        return
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO context_events (chat_id, source, chars) VALUES (?, ?, ?)",
+        (chat_id, source, len(text)),
+    )
+    conn.commit()
+    conn.close()
 
 
 def chat_context_chars(chat_id: str) -> int:
@@ -234,8 +285,15 @@ def chat_context_chars(chat_id: str) -> int:
         "SELECT COALESCE(SUM(LENGTH(content)),0) AS n FROM messages WHERE chat_id = ?",
         (chat_id,),
     ).fetchone()
+    try:
+        ev = conn.execute(
+            "SELECT COALESCE(SUM(chars),0) AS n FROM context_events WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        ev = {"n": 0}
     conn.close()
-    return int(row["n"] or 0)
+    return int(row["n"] or 0) + int(ev["n"] or 0)
 
 
 def get_chat_provider(chat_id: str) -> str:

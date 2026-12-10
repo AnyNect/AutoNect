@@ -26,7 +26,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.ai.providers.deepseek import DeepSeekProvider
 from src.ai.providers.gemini import GeminiProvider
-from src.database import get_chat_provider, get_chat_usage, backfill_usage, chat_context_chars
+from src.database import (get_chat_provider, get_chat_usage, backfill_usage,
+                            chat_context_chars, record_context)
 from src.text.pricing import usage_for as _usage_for
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
@@ -808,6 +809,7 @@ async def chat(request: ChatRequest):
     # message is next (user, feedback, or skill output).
     injected = _queue_runner.drain_injections()
     if injected:
+        record_context(request.session_id, "queue_injection", injected)
         full_prompt = full_prompt + "\n\n" + injected
         logger.info("Injected %d bytes of background-job output", len(injected))
 
@@ -1078,6 +1080,7 @@ async def ai_feedback(request: AIFeedbackRequest):
                 with open(temp_file, 'w', encoding='utf-8') as f:
                     f.write(stdout_content)
                 logger.info("Large output saved to %s (%s bytes)", temp_file, temp_file.stat().st_size)
+                record_context(request.chat_id, "file_output", stdout_content)
 
                 selector = provider.selectors.get("file_input", "input[type='file']")
                 provider.page.wait_for_selector(selector, state="attached", timeout=10000)
@@ -1112,6 +1115,7 @@ async def ai_feedback(request: AIFeedbackRequest):
                 wrapped = build_wrapped_command_output(
                     request.command, request.exit_code, stdout_content or "", request.stderr or ""
                 )
+            record_context(request.chat_id, "command_output", wrapped)
             provider.send_prompt(wrapped + attach_note
                                  + ("\n\n" + queued_block if queued_block else ""))
         return provider.get_response()
