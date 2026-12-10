@@ -162,7 +162,8 @@ function renderChatList() {
         <div class="chat-item ${chat.id === currentChatId ? 'active' : ''}" data-chat-id="${chat.id}">
             <div class="chat-info" onclick="loadChat('${chat.id}')">
                 <div class="chat-name" id="chat-name-${chat.id}">${escapeHtml(chat.name || 'Untitled')}</div>
-                <div class="chat-preview">${escapeHtml(chat.last_message ? chat.last_message.substring(0, 60) : 'No messages')}</div>
+                <div class="chat-preview">${escapeHtml(chat.last_message ? chat.last_message.substring(0, 48) : 'No messages')}</div>
+                ${(chat.tokens_input || chat.tokens_output) ? `<div class="chat-usage-mini">${_fmtTokens((chat.tokens_input||0)+(chat.tokens_output||0))} tok &middot; ${_fmtCost(chat.cost_usd||0)}</div>` : ''}
             </div>
             <div class="chat-actions">
                 <button class="dropdown-btn" onclick="toggleDropdown(event, '${chat.id}')" title="More actions">

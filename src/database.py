@@ -142,13 +142,63 @@ def get_chat_list():
     cur.execute("""
         SELECT c.id, c.name, c.pinned, c.deepseek_url, c.updated_at, c.is_custom_name,
                COALESCE(c.provider, 'deepseek') AS provider,
-               (SELECT content FROM messages WHERE chat_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message
+               (SELECT content FROM messages WHERE chat_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message,
+               (SELECT COALESCE(SUM(cost_usd),0) FROM messages WHERE chat_id = c.id) AS cost_usd,
+               (SELECT COALESCE(SUM(tokens_input),0) FROM messages WHERE chat_id = c.id) AS tokens_input,
+               (SELECT COALESCE(SUM(tokens_output),0) FROM messages WHERE chat_id = c.id) AS tokens_output
         FROM chats c
         ORDER BY c.pinned DESC, c.updated_at DESC
     """)
     rows = cur.fetchall()
     conn.close()
     return [dict(row) for row in rows]
+
+def backfill_usage() -> int:
+    """Compute usage for historical assistant messages that lack it.
+
+    For every assistant row with cost_usd IS NULL, pair it with the most
+    recent PRECEDING user message in the same chat as the prompt, and
+    estimate tokens/cost with the chat's provider. Idempotent: re-running
+    only touches still-null rows. Returns the number of rows updated.
+    """
+    try:
+        from src.text.pricing import usage_for
+    except Exception:
+        return 0
+    conn = get_db()
+    provider_by_chat = {
+        r["id"]: (r["provider"] or "deepseek")
+        for r in conn.execute("SELECT id, COALESCE(provider,'deepseek') AS provider FROM chats")
+    }
+    rows = conn.execute(
+        "SELECT id, chat_id, role, content, thinking FROM messages ORDER BY chat_id, id"
+    ).fetchall()
+    last_user = {}
+    updates = []
+    for r in rows:
+        cid = r["chat_id"]
+        if r["role"] == "user":
+            last_user[cid] = r["content"] or ""
+        elif r["role"] == "assistant":
+            usage = conn.execute(
+                "SELECT cost_usd FROM messages WHERE id = ?", (r["id"],)
+            ).fetchone()
+            if usage and usage["cost_usd"] is not None:
+                continue
+            prov = provider_by_chat.get(cid, "deepseek")
+            u = usage_for(last_user.get(cid, ""), r["content"] or "", r["thinking"] or "", prov)
+            updates.append((u["tokens_input"], u["tokens_output"], u["tokens_thinking"],
+                            u["cost_usd"], u["provider"], u["model"], r["id"]))
+    if updates:
+        conn.executemany(
+            "UPDATE messages SET tokens_input=?, tokens_output=?, tokens_thinking=?, "
+            "cost_usd=?, usage_provider=?, usage_model=? WHERE id=?",
+            updates,
+        )
+        conn.commit()
+    conn.close()
+    return len(updates)
+
 
 def get_chat(chat_id: str):
     conn = get_db()

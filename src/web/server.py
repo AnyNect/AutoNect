@@ -26,7 +26,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.ai.providers.deepseek import DeepSeekProvider
 from src.ai.providers.gemini import GeminiProvider
-from src.database import get_chat_provider, get_chat_usage
+from src.database import get_chat_provider, get_chat_usage, backfill_usage
 from src.text.pricing import usage_for as _usage_for
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
@@ -364,6 +364,15 @@ async def lifespan(app: FastAPI):
         _maybe_start_stt()
     except Exception:
         logger.exception("STT auto-start failed (non-fatal)")
+    # Backfill token/cost usage for historical messages once per boot
+    # (idempotent: only fills rows where cost_usd IS NULL).
+    try:
+        _n = await loop.run_in_executor(None, backfill_usage)
+        if _n:
+            logger.info("Backfilled usage for %d historical message(s)", _n)
+    except Exception:
+        logger.exception("Usage backfill failed (non-fatal)")
+
     _boot_name = (config.get("ai", "provider", default="deepseek") or "deepseek").lower()
     provider = _new_provider(_boot_name)
     # A failed DeepSeek connect must NOT kill the server. The browser is a
