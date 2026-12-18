@@ -1461,6 +1461,17 @@ async def navigate_browser(request: NavigateRequest):
             provider.page.goto(url, timeout=45000,
                                wait_until="domcontentloaded")
             logger.info("Navigation successful (domcontentloaded)")
+
+            # DeepSeek's SPA can land on its "retry loading" button after a
+            # cold navigation (see DeepSeekProvider._click_retry_loading).
+            # connect() polls for it at startup, but a page refresh drives
+            # THIS endpoint instead -- without the poll the tab spins on
+            # "loading" until someone clicks the button by hand. Gemini has
+            # no such button and no such method, hence the getattr guard.
+            click_retry = getattr(provider, "_click_retry_loading", None)
+            if callable(click_retry):
+                if click_retry(attempts=5, delay=1.0):
+                    logger.info("Clicked 'retry loading' after navigation")
         except Exception as e:
             logger.exception("Navigation failed: %s", e)
             raise
