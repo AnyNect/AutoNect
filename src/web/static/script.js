@@ -1864,7 +1864,7 @@ async function sendBatchFeedback(outputs, chatId = null, outputId = null, files 
         });
         if (fbResponse.ok) {
             const fbData = await fbResponse.json();
-            if (fbData.answer) addMessage('assistant', fbData.answer, fbData.thinking, fbData.commands || [], false);
+            if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
             logger.info('Batch feedback processed', { commands: fbData.commands?.length || 0 });
         } else {
             logger.warn('Batch feedback server error', { status: fbResponse.status });
@@ -1890,7 +1890,7 @@ async function sendAttachFeedback(files, chatId = null) {
         });
         if (fbResponse.ok) {
             const fbData = await fbResponse.json();
-            if (fbData.answer) addMessage('assistant', fbData.answer, fbData.thinking, fbData.commands || [], false);
+            if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
             logger.info('Attach feedback processed', { commands: fbData.commands?.length || 0 });
         } else {
             logger.warn('Attach feedback server error', { status: fbResponse.status });
@@ -2185,7 +2185,7 @@ async function handleAllow(card, onComplete = null) {
                 });
                 if (fbResponse.ok) {
                     const fbData = await fbResponse.json();
-                    if (fbData.answer) addMessage('assistant', fbData.answer, fbData.thinking, fbData.commands || [], false);
+                    if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
                     logger.info('Single feedback processed');
                 } else {
                     logger.warn('Single feedback server error', { status: fbResponse.status });
