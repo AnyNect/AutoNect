@@ -1830,7 +1830,7 @@ async function _runRestartReportTurn(content) {
         });
         if (resp && resp.ok) {
             const fb = await resp.json();
-            if (fb.answer) addMessage('assistant', fb.answer, fb.thinking, fb.commands || [], false);
+            if (shouldRenderFeedback(fb)) addMessage('assistant', fb.answer || '', fb.thinking, fb.commands || [], false);
         }
     } catch (e) {
         logger.warn('restart report forward failed', e);
