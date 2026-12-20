@@ -344,6 +344,27 @@ def delete_chat(chat_id: str):
 
 def add_message(chat_id: str, role: str, content: str, thinking: Optional[str] = None, commands: Optional[List[Dict]] = None, usage: Optional[Dict] = None):
     conn = get_db()
+    # Guard (2026-12-16): never store a truly blank row, and never store
+    # a consecutive duplicate assistant reply. A retried feedback POST
+    # after a server restart, or a re-extracted response, used to store
+    # the same answer again -- bloating the re-sent context and the
+    # usage counter (a 10x identical run wasted ~38k input tokens).
+    if (not (content or "").strip() and not (thinking or "").strip()
+            and not commands):
+        conn.close()
+        return
+    if role == "assistant" and (content or "").strip():
+        # Compare only with the IMMEDIATELY previous message in the chat
+        # (any role). Comparing against the last assistant message across
+        # an intervening user turn would wrongly drop a legitimate repeat.
+        prev = conn.execute(
+            "SELECT role, content FROM messages WHERE chat_id = ? "
+            "ORDER BY id DESC LIMIT 1", (chat_id,)
+        ).fetchone()
+        if (prev and prev["role"] == "assistant"
+                and prev["content"] == content):
+            conn.close()
+            return
     commands_json = json.dumps(commands) if commands else None
     conn.execute(
         "INSERT INTO messages (chat_id, role, content, thinking, commands_json, "
@@ -385,4 +406,9 @@ def get_chat_usage(chat_id: str) -> Dict:
         "cost_usd": round(row["cost"], 6),
         "provider": row["provider"],
         "model": row["model"],
+        # 2026-12-16: current context size in chars. The web provider
+        # re-bills the WHOLE conversation every turn, so this -- not the
+        # sum above -- is what the next turn costs. Drives the "start a
+        # new chat" advisory in the footer.
+        "context_chars": chat_context_chars(chat_id),
     }

@@ -150,9 +150,9 @@ except FileNotFoundError:
 MAX_WEBSOCKET_OUTPUT_BYTES = config.get("websocket", "max_output_bytes", default=150_000)
 TERMINAL_COMMAND_TEMPLATE = config.get("terminal", "command", default=["konsole", "-e", "bash", "-c", "{command}; exec bash"])
 FALLBACK_TERMINALS = config.get("terminal", "fallback_terminals", default=["gnome-terminal", "xterm"])
-OUTPUT_FILE_THRESHOLD = 50 * 1024  # 50 KB: above this, output is tailed
-FILE_ATTACH_THRESHOLD = 7 * 1024   # 7 KB: above this, attach as a file
-PER_COMMAND_TAIL_BYTES = 7 * 1024  # 7 KB tail per command when over the ceiling
+OUTPUT_FILE_THRESHOLD = 20 * 1024  # 20 KB: above this, output is tailed
+FILE_ATTACH_THRESHOLD = 3 * 1024   # 3 KB: above this, attach as a file
+PER_COMMAND_TAIL_BYTES = 3 * 1024  # 3 KB tail per command when over the ceiling
 
 # ── Output cache ──
 _output_cache = {}  # key: output_id, value: stdout string
@@ -1297,6 +1297,11 @@ CONTEXT_HEAD_LIMIT = {
     "NEXT_SESSION.md": 12_000,
     "projects/AutoNect/HANDOFF.md": 16_000,
     "projects/Raji'/HANDOFF.md": 12_000,
+    # 2026-12-16: quran_progress.md (newest-first check-ins) and FOR_AI.md
+    # were attached WHOLE -- 27.3K + 12.0K chars (~11.8K tok) every Load
+    # Context. The newest check-ins and the read order are all in the head.
+    "personal/quran_progress.md": 8_000,
+    "FOR_AI.md": 6_000,
 }
 CONTEXT_CACHE_DIR = CONTEXT_ROOT / ".context_cache"
 

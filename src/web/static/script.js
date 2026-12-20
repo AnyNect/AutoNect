@@ -1064,12 +1064,25 @@ function updateUsageFooter(usage) {
     const cost = usage.cost_usd || 0;
     const model = usage.model || (usage.provider === 'gemini' ? 'gemini' : 'deepseek');
     el.classList.add('has-usage');
+    // Context advisory (2026-12-16): the web provider re-bills the whole
+    // conversation every turn, so a long chat costs more per turn than a
+    // short one. Surface the current context size and nudge a new chat
+    // once it is large -- this is the single biggest token lever.
+    var ctxChars = usage.context_chars || 0;
+    var ctxTok = Math.round(ctxChars * 0.3);
+    var ctxWarn = ctxTok >= 40000
+        ? ' &nbsp;|&nbsp; <span style="color:var(--accent-red)">context ' + _fmtTokens(ctxTok) +
+          ' tok &mdash; start a new chat to cut cost/turn</span>'
+        : (ctxTok >= 15000
+            ? ' &nbsp;|&nbsp; <span style="color:var(--color-queued)">context ' +
+              _fmtTokens(ctxTok) + ' tok</span>'
+            : '');
     el.innerHTML =
         'Tokens&nbsp; <b>' + _fmtTokens(ti) + '</b> in &middot; ' +
         '<b>' + _fmtTokens(to) + '</b> out' +
         (th ? ' <span class="usage-think">(' + _fmtTokens(th) + ' thinking)</span>' : '') +
         ' &nbsp;|&nbsp; est. cost at API rates <b>' + _fmtCost(cost) + '</b>' +
-        ' <span class="usage-model">(' + model + ')</span>';
+        ' <span class="usage-model">(' + model + ')</span>' + ctxWarn;
 }
 
 function addMessage(role, content, thinking = '', commands = [], historical = false, parent = null, noScroll = false) {
@@ -1865,6 +1878,7 @@ async function sendBatchFeedback(outputs, chatId = null, outputId = null, files 
         if (fbResponse.ok) {
             const fbData = await fbResponse.json();
             if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
+            if (fbData.chat_usage) updateUsageFooter(fbData.chat_usage);
             logger.info('Batch feedback processed', { commands: fbData.commands?.length || 0 });
         } else {
             logger.warn('Batch feedback server error', { status: fbResponse.status });
@@ -1891,6 +1905,7 @@ async function sendAttachFeedback(files, chatId = null) {
         if (fbResponse.ok) {
             const fbData = await fbResponse.json();
             if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
+            if (fbData.chat_usage) updateUsageFooter(fbData.chat_usage);
             logger.info('Attach feedback processed', { commands: fbData.commands?.length || 0 });
         } else {
             logger.warn('Attach feedback server error', { status: fbResponse.status });
@@ -2186,6 +2201,7 @@ async function handleAllow(card, onComplete = null) {
                 if (fbResponse.ok) {
                     const fbData = await fbResponse.json();
                     if (shouldRenderFeedback(fbData)) addMessage('assistant', fbData.answer || '', fbData.thinking, fbData.commands || [], false);
+                    if (fbData.chat_usage) updateUsageFooter(fbData.chat_usage);
                     logger.info('Single feedback processed');
                 } else {
                     logger.warn('Single feedback server error', { status: fbResponse.status });
