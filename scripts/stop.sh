@@ -33,7 +33,10 @@ targets(){
   # KILL-ALL (no port): every AutoNect app process, every autonect profile's
   # Thorium, and every patchright driver.
   pgrep -f -- "$APPDIR/.venv/bin/AutoNect" 2>/dev/null || true
-  pgrep -f -- "--user-data-dir=$HOME/.autonect/browser-profile( |$)" 2>/dev/null || true
+  # The App Tests copy is a separate tree (Desktop/Projects/App Tests/AutoNect);
+  # "Kill All" must reach it too (it runs on :9000 with browser-profile-9000).
+  pgrep -f -- "Desktop/Projects/App Tests/AutoNect/.venv/bin/AutoNect" 2>/dev/null || true
+  pgrep -f -- "--user-data-dir=$HOME/.autonect/browser-profile" 2>/dev/null || true
   pgrep -f -- "patchright/driver/package/cli.js" 2>/dev/null || true
 }
 
