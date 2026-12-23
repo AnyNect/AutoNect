@@ -76,6 +76,14 @@ def _init_db(conn):
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ctx_chat ON context_events(chat_id)")
+    # Which chat continued which (automatic handoff).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS handoffs (
+            new_chat_id TEXT PRIMARY KEY,
+            old_chat_id TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at)")
     conn.commit()
@@ -294,6 +302,57 @@ def chat_context_chars(chat_id: str) -> int:
         ev = {"n": 0}
     conn.close()
     return int(row["n"] or 0) + int(ev["n"] or 0)
+
+
+def add_handoff(old_chat_id: str, new_chat_id: str) -> None:
+    conn = get_db()
+    conn.execute("INSERT OR REPLACE INTO handoffs (new_chat_id, old_chat_id) "
+                 "VALUES (?, ?)", (new_chat_id, old_chat_id))
+    conn.commit()
+    conn.close()
+
+
+def handoff_parent(chat_id: str) -> Optional[str]:
+    conn = get_db()
+    row = conn.execute("SELECT old_chat_id FROM handoffs WHERE new_chat_id = ?",
+                       (chat_id,)).fetchone()
+    conn.close()
+    return row["old_chat_id"] if row else None
+
+
+def _count_messages(chat_id: str, role: str) -> int:
+    conn = get_db()
+    row = conn.execute("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? "
+                       "AND role = ?", (chat_id, role)).fetchone()
+    conn.close()
+    return row["n"]
+
+
+def reply_count(chat_id: str) -> int:
+    return _count_messages(chat_id, "assistant")
+
+
+def handoff_chain(chat_id: str) -> int:
+    """How many handoffs led here without the user sending a message."""
+    n, seen = 0, set()
+    while chat_id and chat_id not in seen:
+        seen.add(chat_id)
+        parent = handoff_parent(chat_id)
+        if not parent or _count_messages(chat_id, "user"):
+            break
+        n += 1
+        chat_id = parent
+    return n
+
+
+def recent_reply_chars(chat_id: str, replies: int = 2) -> int:
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT LENGTH(content) AS n FROM messages WHERE chat_id = ? "
+        "AND role = 'assistant' ORDER BY id DESC LIMIT ?",
+        (chat_id, replies)).fetchall()
+    conn.close()
+    return sum(r["n"] or 0 for r in rows) if len(rows) == replies else 0
 
 
 def get_chat_provider(chat_id: str) -> str:

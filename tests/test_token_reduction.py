@@ -1,27 +1,19 @@
 """Regression tests for the 2026-12-16 token-reduction work.
 
-- non-consecutive repeated long lines are collapsed (compress)
+- non-consecutive repeated lines are kept (compress must not lose code)
 - context files are head-capped so Load Context stays small
 - output thresholds are tighter
 """
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.text.compress import compress, collapse_repeated_lines, verify
+from src.text.compress import compress, verify
 
 
-def test_nonconsecutive_repeat_collapsed():
-    line = "cd /home/zizouurl/Desktop/AutoNect && grep -rn foo src/ --include=*.py"
-    src = "\n".join(["a", line, "b", line, "c", line, "d"])
-    out = compress(src)
-    assert out.count(line) == 1, out
-    assert verify(src, out) == []
-
-
-def test_short_lines_not_deduped():
-    src = "\n".join(["a", "b", "a", "b", "a", "b"])
-    out = collapse_repeated_lines(src)
-    assert out == src
+def test_nonconsecutive_repeats_are_kept():
+    line = "    connection = database.connect(settings.url)"
+    src = "\n".join(["def load_user(i):", line, "def load_chat(i):", line])
+    assert compress(src) == src
 
 
 def test_verified_tokens_survive():
@@ -45,7 +37,8 @@ def test_output_thresholds_tightened():
     from src.web import server
     assert server.FILE_ATTACH_THRESHOLD <= 4 * 1024
     assert server.OUTPUT_FILE_THRESHOLD <= 25 * 1024
-    assert server.PER_COMMAND_TAIL_BYTES <= 4 * 1024
+    from src.text.output_limit import OUTPUT_LIMIT
+    assert OUTPUT_LIMIT <= 6 * 1024
 
 
 def test_chat_usage_exposes_context_chars(tmp_path):

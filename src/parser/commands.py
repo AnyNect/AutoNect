@@ -20,7 +20,7 @@ True.
 import re
 from typing import Dict, List
 
-KNOWN_SKILLS = {"command", "attach", "kaggle", "research"}
+KNOWN_SKILLS = {"command", "attach", "kaggle", "research", "handoff"}
 # Only these have a background form. attach is instantaneous (path
 # validation), so a queue prefix on it degrades to plain attach
 # instead of being dropped by the dispatcher (bug 2026-10-06).

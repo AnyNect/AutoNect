@@ -76,7 +76,7 @@ _EXTRACT_JS = r"""
   const content = kids.length ? kids[0] : last;
   const clone = content.cloneNode(true);
 
-  const LANG_RE = /^(python|py|javascript|js|typescript|ts|bash|shell|sh|zsh|command|queuecommand|attach|queueattach|kaggle|queuekaggle|research|queueresearch|json|html|css|xml|yaml|yml|sql|text|plaintext|c|cpp|c\+\+|java|go|rust|ruby|php|markdown|md|dockerfile|diff|console|output)$/i;
+  const LANG_RE = /^(python|py|javascript|js|typescript|ts|bash|shell|sh|zsh|command|queuecommand|attach|queueattach|kaggle|queuekaggle|research|queueresearch|handoff|json|html|css|xml|yaml|yml|sql|text|plaintext|c|cpp|c\+\+|java|go|rust|ruby|php|markdown|md|dockerfile|diff|console|output)$/i;
   function langFor(pre) {
     let e = pre;
     for (let k = 0; k < 6 && e; k++) {
@@ -110,7 +110,7 @@ _EXTRACT_JS = r"""
 
 _SKILL_LANGS = {
     "command", "queuecommand", "attach", "queueattach",
-    "kaggle", "queuekaggle", "research", "queueresearch",
+    "kaggle", "queuekaggle", "research", "queueresearch", "handoff",
 }
 
 

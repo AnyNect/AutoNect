@@ -24,7 +24,7 @@ import time
 import uuid
 from typing import Dict, List, Optional
 
-MAX_INJECTION_BYTES = 60 * 1024  # cap a job's stdout in the injection block
+from src.text.output_limit import cap_fields
 
 _jobs: Dict[str, dict] = {}
 _jobs_lock = threading.Lock()
@@ -49,12 +49,7 @@ def _now() -> float:
     return time.time()
 
 def _format_injection(job: dict) -> str:
-    out = job.get("stdout", "") or ""
-    err = job.get("stderr", "") or ""
-    if len(out) > MAX_INJECTION_BYTES:
-        out = f"...[truncated, showing last {MAX_INJECTION_BYTES} bytes]\n" + out[-MAX_INJECTION_BYTES:]
-    if len(err) > MAX_INJECTION_BYTES:
-        err = f"...[truncated, showing last {MAX_INJECTION_BYTES} bytes]\n" + err[-MAX_INJECTION_BYTES:]
+    out, err = cap_fields([job.get("stdout", ""), job.get("stderr", "")])
     return (
         "[BACKGROUND JOB COMPLETE]\n"
         f"job      {job['job_id']}\n"

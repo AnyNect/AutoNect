@@ -40,27 +40,6 @@ def collapse_runs(text):
  return chr(10).join(out)
 
 
-def collapse_repeated_lines(text, min_len=40):
- """Drop non-consecutive repeats of a long line, keeping first occurrence.
-
- A build log or `git diff` often repeats the SAME long line far apart
- (e.g. the same `cd /path` or import line 50 times). collapse_runs()
- only catches consecutive runs; this catches the rest. Load-bearing
- lines (hashes/paths/urls) are never dropped because the line is
- kept in full the first time -- verify() still sees every token.
-"""
- lines = text.splitlines()
- seen = set()
- out = []
- for ln in lines:
-  key = ln.strip()
-  if len(key) >= min_len:
-   if key in seen:
-    continue
-   seen.add(key)
-  out.append(ln)
- return chr(10).join(out)
-
 def tokens(text):
  found = {}
  for name, rx in PATTERNS:
@@ -82,8 +61,10 @@ def verify(original, compressed):
 
 def compress(text, max_lines=0):
  cleaned = strip_ansi(text)
+ # Only consecutive runs are collapsed (and marked with a count). Dropping
+ # non-consecutive repeats silently removed lines from source code the AI
+ # was reading, which verify() cannot detect.
  out = collapse_runs(cleaned)
- out = collapse_repeated_lines(out)
  if max_lines and out.count(chr(10)) + 1 > max_lines:
   lines = out.splitlines()
   head = max_lines // 2

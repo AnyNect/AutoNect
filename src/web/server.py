@@ -27,7 +27,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from src.ai.providers.deepseek import DeepSeekProvider
 from src.ai.providers.gemini import GeminiProvider
 from src.database import (get_chat_provider, get_chat_usage, backfill_usage,
-                            chat_context_chars, record_context)
+                            chat_context_chars, record_context,
+                            add_handoff, handoff_parent, handoff_chain,
+                            reply_count, recent_reply_chars)
 from src.text.pricing import usage_for as _usage_for
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
@@ -38,6 +40,8 @@ from src.security import CommandGuard
 from src.security.syntax import check_bash_syntax
 from src.core.config import config
 from src.text.optimize import optimize_output as _optimize_output
+from src.text.output_limit import cap_fields as _cap_fields
+from src.text import context_budget as _budget
 from src.database import upsert_chat, add_message, get_chat_list, get_chat, get_chat_by_url, update_chat, delete_chat, update_chat_name, chat_exists
 
 # =============================================================================
@@ -150,9 +154,21 @@ except FileNotFoundError:
 MAX_WEBSOCKET_OUTPUT_BYTES = config.get("websocket", "max_output_bytes", default=150_000)
 TERMINAL_COMMAND_TEMPLATE = config.get("terminal", "command", default=["konsole", "-e", "bash", "-c", "{command}; exec bash"])
 FALLBACK_TERMINALS = config.get("terminal", "fallback_terminals", default=["gnome-terminal", "xterm"])
-OUTPUT_FILE_THRESHOLD = 20 * 1024  # 20 KB: above this, output is tailed
-FILE_ATTACH_THRESHOLD = 3 * 1024   # 3 KB: above this, attach as a file
-PER_COMMAND_TAIL_BYTES = 3 * 1024  # 3 KB tail per command when over the ceiling
+OUTPUT_FILE_THRESHOLD = 20 * 1024  # 20 KB: above this, a user prompt is attached
+FILE_ATTACH_THRESHOLD = 3 * 1024   # 3 KB: above this, attach as a file (avoids page lag)
+
+# Automatic handoff (see src/text/context_budget.py).
+HANDOFF_ENABLED = config.get("handoff", "enabled", default=True)
+HANDOFF_FORCE = config.get("handoff", "force_at_limit", default=True)
+HANDOFF_LEVELS = {
+    "notice": config.get("handoff", "notice_chars", default=_budget.NOTICE),
+    "urge": config.get("handoff", "urge_chars", default=_budget.URGE),
+    "limit": config.get("handoff", "limit_chars", default=_budget.LIMIT),
+}
+HANDOFF_DIR = Path("data/handoffs")
+_TEXT_SUFFIXES = {".txt", ".md", ".log", ".py", ".js", ".ts", ".tsx", ".jsx",
+                  ".json", ".html", ".css", ".sh", ".yml", ".yaml", ".toml",
+                  ".csv", ".cpp", ".c", ".h", ".rs", ".go", ".java", ".sql"}
 
 # ── Output cache ──
 _output_cache = {}  # key: output_id, value: stdout string
@@ -465,6 +481,12 @@ class ChatResponse(BaseModel):
     chat_usage: dict | None = None
 
 
+class HandoffRequest(BaseModel):
+    chat_id: str
+    payload: str
+    force: bool = False
+
+
 class AIFeedbackRequest(BaseModel):
     commands: list[dict] = []
     files: list[str] = []
@@ -496,13 +518,73 @@ class NavigateRequest(BaseModel):
 # Helper Functions
 # =============================================================================
 
-def _tail_bytes(text: str, n: int) -> str:
-    """Return the last n bytes of text, with a marker when truncated."""
-    if not text:
+def _context_line(chat_id) -> str:
+    """The [CONTEXT] line for the next message of this chat, or ''."""
+    if not HANDOFF_ENABLED or not chat_id:
         return ""
-    if len(text) <= n:
-        return text
-    return f"...[truncated, showing last {n} bytes]\n" + text[-n:]
+    chars = chat_context_chars(chat_id)
+    recent = recent_reply_chars(chat_id)
+    ignored = bool(HANDOFF_FORCE and recent
+                   and chars - recent >= HANDOFF_LEVELS["limit"])
+    return _budget.context_line(chars, ignored, **HANDOFF_LEVELS)
+
+
+def _with_line(message: str, chat_id) -> str:
+    line = _context_line(chat_id)
+    return f"{message}\n\n{line}" if line else message
+
+
+def _record_files(chat_id, paths) -> None:
+    """Count attached text files: the model keeps reading them."""
+    for raw in paths:
+        path = Path(raw)
+        try:
+            if path.suffix.lower() in _TEXT_SUFFIXES:
+                record_context(chat_id, "attached_file",
+                               path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+
+
+def _write_temp(prefix: str, text: str) -> Path:
+    path = TMP_DIR / f"{prefix}_{uuid.uuid4().hex[:8]}.txt"
+    path.write_text(text, encoding="utf-8", errors="replace")
+    return path
+
+
+def _upload(paths) -> None:
+    selector = provider.selectors.get("file_input", "input[type='file']")
+    provider.page.wait_for_selector(selector, state="attached", timeout=10000)
+    provider.page.set_input_files(selector, [str(p) for p in paths])
+
+
+def _send_with_block(message: str, block: str, files=()) -> None:
+    """Send ``message`` plus an optional large text block.
+
+    A block over FILE_ATTACH_THRESHOLD goes as a file, so the page does
+    not lag. ``files`` are uploaded in the same request.
+    """
+    uploads = list(files)
+    temp = None
+    try:
+        if block and len(block) > FILE_ATTACH_THRESHOLD:
+            temp = _write_temp("block", block)
+            uploads.append(temp)
+            message += "\n\nThe rest of this message is attached as a file. Read it."
+        elif block:
+            message += "\n\n" + block
+        if uploads:
+            try:
+                _upload(uploads)
+            except Exception:
+                if temp is None:
+                    raise
+                logger.exception("Block attach failed; sending inline")
+                message += "\n\n" + block
+        provider.send_prompt(message)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def build_wrapped_command_output(command: str, exit_code: int, stdout: str, stderr: str) -> str:
@@ -809,9 +891,11 @@ async def chat(request: ChatRequest):
     # message is next (user, feedback, or skill output).
     injected = _queue_runner.drain_injections()
     if injected:
-        record_context(request.session_id, "queue_injection", injected)
-        full_prompt = full_prompt + "\n\n" + injected
         logger.info("Injected %d bytes of background-job output", len(injected))
+    context_line = "" if is_new_chat else _context_line(request.session_id)
+    if context_line:
+        full_prompt = f"{full_prompt}\n\n{context_line}"
+    loaded_files = []
 
     def send_and_get():
         # Load Context: attach the read-order files DIRECTLY to DeepSeek
@@ -824,6 +908,7 @@ async def chat(request: ChatRequest):
                 selector = provider.selectors.get("file_input", "input[type='file']")
                 provider.page.wait_for_selector(selector, state="attached", timeout=10000)
                 provider.page.set_input_files(selector, paths)
+                loaded_files.extend(paths)
             instruction = (
                 "The session-start context files are attached. Read them, then "
                 "follow the session-start protocol in FOR_AI.md: run the "
@@ -836,17 +921,20 @@ async def chat(request: ChatRequest):
             # drop the system prompt on a fresh session.
             if is_new_chat and SYSTEM_PROMPT:
                 instruction = SYSTEM_PROMPT + "\n\n" + instruction
-            provider.send_prompt(instruction)
+            _send_with_block(instruction, injected)
             return provider.get_response()
 
         # If the assembled prompt exceeds the output-file threshold, attach
         # it as a file (mirroring the large-command-output path) instead of
         # filling the textarea, so nothing is truncated.
-        if len(full_prompt) > OUTPUT_FILE_THRESHOLD:
+        outbound = f"{full_prompt}\n\n{injected}" if injected else full_prompt
+        if injected and len(outbound) <= OUTPUT_FILE_THRESHOLD:
+            _send_with_block(full_prompt, injected)
+        elif len(outbound) > OUTPUT_FILE_THRESHOLD:
             temp_file = TMP_DIR / f"prompt_{uuid.uuid4().hex[:8]}.txt"
             try:
                 with open(temp_file, "w", encoding="utf-8") as f:
-                    f.write(full_prompt)
+                    f.write(outbound)
                 logger.info(
                     "Large prompt saved to %s (%s bytes)",
                     temp_file, temp_file.stat().st_size,
@@ -863,7 +951,7 @@ async def chat(request: ChatRequest):
                 )
             except Exception as e:
                 logger.error("Large-prompt file attach failed; sending inline: %s", e)
-                provider.send_prompt(full_prompt)
+                provider.send_prompt(outbound)
             finally:
                 try:
                     if temp_file.exists():
@@ -871,7 +959,7 @@ async def chat(request: ChatRequest):
                 except Exception:
                     pass
         else:
-            provider.send_prompt(full_prompt)
+            provider.send_prompt(outbound)
         return provider.get_response()
 
     try:
@@ -894,6 +982,12 @@ async def chat(request: ChatRequest):
         chat_name = request.prompt[:50] if is_new_chat else None
         upsert_chat(request.session_id, deepseek_url, chat_name,
                     provider=chat_provider if is_new_chat else None)
+        # After upsert: the rows reference the chat.
+        if is_new_chat:
+            record_context(request.session_id, "system_prompt", SYSTEM_PROMPT)
+        if injected:
+            record_context(request.session_id, "queue_injection", injected)
+        _record_files(request.session_id, loaded_files)
 
         _prior = chat_context_chars(request.session_id)
         usage = _usage_for(request.prompt, answer, thinking or "", chat_provider,
@@ -964,160 +1058,79 @@ async def ai_feedback(request: AIFeedbackRequest):
                 logger.warning("attach resolve failed for %r: %s", raw, e)
 
         has_cmd_work = bool(stdout) or bool(request.commands) or bool(request.command)
-
-        if attach_paths:
-            selector = provider.selectors.get("file_input", "input[type='file']")
-            provider.page.wait_for_selector(selector, state="attached", timeout=10000)
-            provider.page.set_input_files(selector, attach_paths)
-            logger.info("Feedback: attached %d file(s)", len(attach_paths))
+        attached_note = (
+            "[ATTACHED FILES]\n"
+            "The files you requested are attached. "
+            "Read them and continue with the task.\n"
+            "[/ATTACHED FILES]"
+        )
 
         # Attach-only turn: deliver the files, no command text.
         if not has_cmd_work:
-            provider.send_prompt(
-                "[ATTACHED FILES]\n"
-                "The files you requested are attached. "
-                "Read them and continue with the task.\n"
-                "[/ATTACHED FILES]"
-                + ("\n\n" + queued_block if queued_block else "")
-            )
+            _record_files(request.chat_id, attach_paths)
+            record_context(request.chat_id, "queue_injection", queued_block)
+            _send_with_block(_with_line(attached_note, request.chat_id),
+                             queued_block, attach_paths)
             return provider.get_response()
 
-        attach_note = ""
-        if attach_paths:
-            attach_note = (
-                "\n\n[ATTACHED FILES]\n"
-                "The files you requested are attached. "
-                "Read them and continue with the task.\n"
-                "[/ATTACHED FILES]"
-            )
-
-        stdout_content = stdout
-        command_display = request.command or ""
-        cmds = request.commands or []
-        is_multi = bool(cmds) and not stdout_content
-
-        def _assemble(cmd_list):
-            out = ""
-            for cmd in cmd_list:
-                out += f"Command: {cmd.get('command', '')}\n"
-                out += f"Exit code: {cmd.get('exit_code', -1)}\n"
-                out += f"stdout:\n{cmd.get('stdout', '')}\n"
-                out += f"stderr:\n{cmd.get('stderr', '')}\n\n"
-            return out
-
-        if is_multi:
-            stdout_content = _assemble(cmds)
-            # HAZARD 4 (2026-10-07): do NOT join with " | " -- the
-            # commands were NOT piped; the frontend runs each card
-            # separately over /ws/execute.  A pipe-joined header told
-            # the AI the blocks ran as `A | B | C`, which is false.
-            command_display = " ; ".join(
-                c.get('command', '') for c in cmds) or "multiple commands"
-
-        # TOKEN OPTIMIZER (2026-12-08): losslessly compress stdout/stderr
-        # BEFORE any destructive tail. compress() strips ANSI and collapses
-        # identical-line runs; verify() proves no hash/path/url/version/number
-        # was lost. If verify reports ANY loss, the original field is kept --
-        # the optimizer can never silently drop load-bearing text. Result: a
-        # large log that compresses under the threshold is inlined WHOLE
-        # instead of being tailed to 7 KB.
-        _pre_opt_size = len(stdout_content) if stdout_content else 0
         def _opt_field(txt):
+            # Losslessly strip ANSI and collapse runs before any cut.
             if not txt:
-                return txt
+                return txt or ""
             try:
                 return _optimize_output(txt)
             except Exception:
                 return txt
+
+        cmds = request.commands or []
+        is_multi = bool(cmds) and not stdout
         if is_multi:
-            cmds = [
-                {**c,
-                 'stdout': _opt_field(c.get('stdout', '')),
-                 'stderr': _opt_field(c.get('stderr', ''))}
-                for c in cmds
-            ]
-            stdout_content = _assemble(cmds)
-        elif stdout_content:
-            stdout_content = _opt_field(stdout_content)
-        _post_opt_size = len(stdout_content) if stdout_content else 0
-        if _pre_opt_size != _post_opt_size:
-            logger.info(
-                "Token optimizer: output %d -> %d bytes (%d%% saved)",
-                _pre_opt_size, _post_opt_size,
-                round(100 * (1 - _post_opt_size / _pre_opt_size))
-                if _pre_opt_size else 0,
-            )
-
-        # Original (pre-truncation) size drives the file-vs-inline decision.
-        # Use the POST-optimizer size: compressed content that now fits under
-        # the threshold should be inlined, not treated as oversized.
-        original_size = len(stdout_content) if stdout_content else 0
-
-        # Ceiling: above OUTPUT_FILE_THRESHOLD (50 KB), tail to the last
-        # PER_COMMAND_TAIL_BYTES (7 KB). Multi-command runs tail each
-        # command's stdout and stderr; a single command's blob is tailed
-        # whole. Truncation runs before the file-vs-inline decision so the
-        # attached file carries the tailed content.
-        if stdout_content and original_size > OUTPUT_FILE_THRESHOLD:
-            if is_multi:
-                cmds = [
-                    {**c,
-                     'stdout': _tail_bytes(c.get('stdout', ''), PER_COMMAND_TAIL_BYTES),
-                     'stderr': _tail_bytes(c.get('stderr', ''), PER_COMMAND_TAIL_BYTES)}
-                    for c in cmds
-                ]
-                stdout_content = _assemble(cmds)
-                command_display = " ; ".join(
-                    c.get('command', '') for c in cmds) or command_display
-            else:
-                stdout_content = _tail_bytes(stdout_content, PER_COMMAND_TAIL_BYTES)
-
-        # File if the ORIGINAL output exceeded FILE_ATTACH_THRESHOLD (7 KB);
-        # otherwise inline.
-        if stdout_content and original_size > FILE_ATTACH_THRESHOLD:
-            temp_file = TMP_DIR / f"output_{uuid.uuid4().hex[:8]}.txt"
-            try:
-                with open(temp_file, 'w', encoding='utf-8') as f:
-                    f.write(stdout_content)
-                logger.info("Large output saved to %s (%s bytes)", temp_file, temp_file.stat().st_size)
-                record_context(request.chat_id, "file_output", stdout_content)
-
-                selector = provider.selectors.get("file_input", "input[type='file']")
-                provider.page.wait_for_selector(selector, state="attached", timeout=10000)
-                provider.page.set_input_files(selector, str(temp_file))
-                logger.info("Large output file attached to DeepSeek: %s", temp_file.name)
-
-                provider.send_prompt(
-                    f"[SYSTEM_COMMAND_OUTPUT]\nCommand: {command_display or 'unknown'}\nThe output is attached as a file.\n[/SYSTEM_COMMAND_OUTPUT]" + attach_note
-                    + ("\n\n" + queued_block if queued_block else "")
-                )
-            except Exception as e:
-                logger.error("Failed to upload output file: %s", e)
-                truncated = stdout_content[:1000] + "...\n[Output truncated, too large to include]"
-                if cmds:
-                    wrapped = f"[SYSTEM_COMMAND_OUTPUT]\nCommand: {command_display}\nstdout:\n{truncated}\n[/SYSTEM_COMMAND_OUTPUT]"
-                else:
-                    wrapped = build_wrapped_command_output(
-                        request.command, request.exit_code, truncated, request.stderr or ""
-                    )
-                provider.send_prompt(wrapped + attach_note
-                                     + ("\n\n" + queued_block if queued_block else ""))
-            finally:
-                try:
-                    if temp_file.exists():
-                        temp_file.unlink()
-                except Exception:
-                    pass
+            fields = []
+            for c in cmds:
+                fields += [_opt_field(c.get("stdout", "")),
+                           _opt_field(c.get("stderr", ""))]
+            fields = _cap_fields(fields)
+            cmds = [{**c, "stdout": fields[2 * i], "stderr": fields[2 * i + 1]}
+                    for i, c in enumerate(cmds)]
+            wrapped = build_wrapped_commands_output(cmds)
+            command_display = " ; ".join(c.get("command", "") for c in cmds)
         else:
-            if cmds:
-                wrapped = build_wrapped_commands_output(cmds)
-            else:
-                wrapped = build_wrapped_command_output(
-                    request.command, request.exit_code, stdout_content or "", request.stderr or ""
-                )
-            record_context(request.chat_id, "command_output", wrapped)
-            provider.send_prompt(wrapped + attach_note
-                                 + ("\n\n" + queued_block if queued_block else ""))
+            out, err = _cap_fields([_opt_field(stdout), _opt_field(request.stderr)])
+            wrapped = build_wrapped_command_output(
+                request.command, request.exit_code, out, err)
+            command_display = request.command or ""
+
+        record_context(request.chat_id, "command_output", wrapped)
+        record_context(request.chat_id, "queue_injection", queued_block)
+        _record_files(request.chat_id, attach_paths)
+
+        uploads = list(attach_paths)
+        temp_file = None
+        message = wrapped
+        note = "\n\n" + attached_note if attach_paths else ""
+        try:
+            if len(wrapped) > FILE_ATTACH_THRESHOLD:
+                temp_file = _write_temp("output", wrapped)
+                uploads.append(temp_file)
+                header = command_display or "unknown"
+                if len(header) > 300:
+                    header = header[:300] + "..."
+                message = (f"[SYSTEM_COMMAND_OUTPUT]\nCommand: {header}\n"
+                           "The output is attached as a file.\n"
+                           "[/SYSTEM_COMMAND_OUTPUT]")
+            message = _with_line(message + note, request.chat_id)
+            try:
+                _send_with_block(message, queued_block, uploads)
+            except Exception as e:
+                if temp_file is None:
+                    raise
+                logger.error("Failed to upload output file: %s", e)
+                short = wrapped[:1000] + "...\n[Output truncated, upload failed]"
+                _send_with_block(_with_line(short + note, request.chat_id),
+                                 queued_block, attach_paths)
+        finally:
+            if temp_file is not None:
+                temp_file.unlink(missing_ok=True)
         return provider.get_response()
 
     try:
@@ -1183,11 +1196,9 @@ async def queue_flush(request: Request):
     loop = asyncio.get_running_loop()
 
     def send_and_get():
-        provider.send_prompt(
+        _send_with_block(_with_line(
             "A background job you launched has finished. "
-            "Its output is below -- react to it as you normally would.\n\n"
-            + block
-        )
+            "React to its output as you normally would.", chat_id), block)
         return provider.get_response()
 
     try:
@@ -1195,15 +1206,113 @@ async def queue_flush(request: Request):
         thinking, answer, commands = _extract_response(ai_response)
         logger.info("Queue flush turn complete, commands=%d, answer_len=%d",
                     len(commands), len(answer or ""))
+        chat_usage = None
         if chat_id:
-            add_message(chat_id, "assistant", answer, thinking, commands)
+            record_context(chat_id, "queue_injection", block)
+            usage = _usage_for("", answer, thinking or "",
+                               get_chat_provider(chat_id),
+                               prior_chars=chat_context_chars(chat_id))
+            add_message(chat_id, "assistant", answer, thinking, commands, usage=usage)
+            chat_usage = get_chat_usage(chat_id)
             logger.info("Stored flush response for chat %s", chat_id)
-        return {"flushed": True, "thinking": thinking,
-                "answer": answer, "commands": commands}
+        return {"flushed": True, "thinking": thinking, "answer": answer,
+                "commands": commands, "chat_usage": chat_usage}
     except Exception as e:
         logger.exception("Queue flush failed; requeueing block")
         _queue_runner.requeue_injections(block)
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/api/handoff")
+async def handoff(request: HandoffRequest):
+    """Continue a chat in a new one, seeded with the AI's handoff notes."""
+    def _refuse(reason: str, can_force: bool = True):
+        logger.info("Handoff not done for %s: %s", request.chat_id, reason)
+        return {"switched": False, "reason": reason, "can_force": can_force}
+
+    old_id, notes = request.chat_id, request.payload.strip()
+    if not HANDOFF_ENABLED:
+        return _refuse("automatic handoff is turned off", False)
+    if not notes or not chat_exists(old_id):
+        return _refuse("nothing to hand off", False)
+    if not request.force:
+        too_new = reply_count(old_id) <= _budget.MIN_REPLIES
+        if too_new and not _context_line(old_id):
+            return _refuse("this chat has only just started")
+        if handoff_chain(old_id) >= _budget.MAX_CHAIN:
+            return _refuse(f"{_budget.MAX_CHAIN} handoffs in a row without a "
+                           "message from you")
+    if not provider:
+        return JSONResponse(status_code=500, content={"error": "Provider not initialized"})
+
+    # Save the notes first, so a failed switch loses nothing.
+    HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9-]", "_", old_id)
+    notes_file = HANDOFF_DIR / f"{safe_id}.md"
+    notes_file.write_text(notes, encoding="utf-8")
+
+    old_chat = get_chat(old_id)
+    chat_provider = get_chat_provider(old_id)
+    new_id = str(uuid.uuid4())
+    loop = asyncio.get_running_loop()
+    try:
+        await ensure_provider(chat_provider)
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"error": str(e)})
+
+    intro = (
+        "This chat continues an earlier one. Read the handoff notes below, "
+        "read any handoff files they list, and carry on with the next step."
+    )
+    message = f"{SYSTEM_PROMPT}\n\n{intro}" if SYSTEM_PROMPT else intro
+    jobs = {"block": ""}
+
+    def switch_and_send():
+        home = ("https://gemini.google.com/app" if chat_provider == "gemini"
+                else "https://chat.deepseek.com/")
+        provider.page.goto(home, timeout=45000, wait_until="domcontentloaded")
+        click_retry = getattr(provider, "_click_retry_loading", None)
+        if callable(click_retry):
+            click_retry(attempts=5, delay=1.0)
+        jobs["block"] = _queue_runner.drain_injections()
+        block = f"[HANDOFF NOTES]\n{notes}\n[/HANDOFF NOTES]"
+        if jobs["block"]:
+            block += "\n\n" + jobs["block"]
+        _send_with_block(message, block)
+        response = provider.get_response()
+        return response, provider.page.url
+
+    try:
+        response, url = await loop.run_in_executor(_provider_executor, switch_and_send)
+        thinking, answer, commands = _extract_response(response, new_id)
+    except Exception as e:
+        logger.exception("Handoff failed; staying in chat %s", old_id)
+        _queue_runner.requeue_injections(jobs["block"])
+        old_url = (old_chat or {}).get("deepseek_url")
+        if old_url:
+            try:
+                await loop.run_in_executor(
+                    _provider_executor,
+                    lambda: provider.page.goto(old_url, wait_until="domcontentloaded"))
+            except Exception:
+                logger.exception("Could not return to the old chat")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    global _current_chat_id
+    _current_chat_id = new_id
+    await loop.run_in_executor(_provider_executor, _save_last_url)
+    old_name = (old_chat or {}).get("name") or "chat"
+    upsert_chat(new_id, url, f"{old_name[:40]} (continued)", provider=chat_provider)
+    add_handoff(old_id, new_id)
+    record_context(new_id, "system_prompt", SYSTEM_PROMPT)
+    record_context(new_id, "handoff", notes)
+    record_context(new_id, "queue_injection", jobs["block"])
+    usage = _usage_for("", answer, thinking or "", chat_provider,
+                       prior_chars=chat_context_chars(new_id))
+    add_message(new_id, "assistant", answer, thinking, commands, usage=usage)
+    return {"switched": True, "session_id": new_id, "parent_id": old_id,
+            "thinking": thinking, "answer": answer, "commands": commands,
+            "chat_usage": get_chat_usage(new_id)}
 
 
 @app.post("/api/open-terminal")
@@ -1417,6 +1526,7 @@ async def get_chat_history(chat_id: str):
     if not chat:
         return JSONResponse(status_code=404, content={"error": "Chat not found"})
     chat["usage"] = get_chat_usage(chat_id)
+    chat["parent_id"] = handoff_parent(chat_id)
     return JSONResponse(content=chat)
 
 

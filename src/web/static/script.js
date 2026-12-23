@@ -58,6 +58,93 @@ let isCommandExecuting = false;
 // (issue #7).
 let pendingFeedback = 0;
 
+/* ── Automatic handoff ──
+   The AI asks with a ``handoff`` block. The switch waits until every
+   command has run and reported back, and holds queued messages so they
+   go to the new chat. */
+let pendingHandoff = null;
+let handoffInFlight = false;
+
+function maybeRunHandoff() {
+    if (!pendingHandoff || handoffInFlight) return;
+    if (isProcessing || isPaused || hasPendingCommandWork()) return;
+    const next = pendingHandoff;
+    pendingHandoff = null;
+    runHandoff(next.payload, false);
+}
+
+function handoffNotice(text, buttonLabel, onClick) {
+    const row = document.createElement('div');
+    row.className = 'message-row assistant';
+    const content = document.createElement('div');
+    content.className = 'message-content';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.style.color = 'var(--text-muted)';
+    bubble.textContent = text + ' ';
+    if (buttonLabel) {
+        const btn = document.createElement('button');
+        btn.textContent = buttonLabel;
+        btn.onclick = () => { btn.disabled = true; onClick(); };
+        bubble.appendChild(btn);
+    }
+    content.appendChild(bubble);
+    row.appendChild(content);
+    chatArea.appendChild(row);
+    scrollToBottom();
+}
+
+async function runHandoff(payload, force) {
+    const oldId = currentChatId;
+    if (!oldId || handoffInFlight) return;
+    handoffInFlight = true;
+    isProcessing = true;
+    showLoading();
+    const retry = (label) => () => {
+        pendingHandoff = null;
+        if (currentChatId === oldId && !isProcessing) runHandoff(payload, true);
+        else handoffNotice('Busy right now.', label, retry(label));
+    };
+    try {
+        // No automatic retry: a repeat could open a second chat.
+        const resp = await fetch('/api/handoff', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: oldId, payload: payload, force: force }),
+        });
+        if (!resp.ok) throw new Error('Server returned ' + resp.status);
+        const data = await resp.json();
+        removeLoading();
+        if (!data.switched) {
+            handoffNotice('Handoff skipped: ' + data.reason + '.',
+                          data.can_force ? 'Continue anyway' : null, retry('Continue anyway'));
+        } else if (currentChatId === oldId) {
+            currentChatId = data.session_id;
+            chatArea.innerHTML = '';
+            handoffNotice('Continued from the previous chat.', 'Open previous chat',
+                          () => loadChat(data.parent_id));
+            if (shouldRenderFeedback(data)) {
+                addMessage('assistant', data.answer || '', data.thinking, data.commands || [], false);
+            }
+            if (data.chat_usage) updateUsageFooter(data.chat_usage);
+            await loadChatList();
+        } else {
+            await loadChatList();   // user moved on; leave their view alone
+        }
+    } catch (error) {
+        logger.error('Handoff failed', error);
+        removeLoading();
+        handoffNotice('Handoff failed: ' + error.message + '.', 'Retry', retry('Retry'));
+    } finally {
+        handoffInFlight = false;
+        if (!(activeCommandGroup && !activeCommandGroup.resolved)) {
+            isProcessing = false;
+            sendBtn.disabled = !promptInput.value.trim();
+            processNextQueueTask();
+        }
+    }
+}
+
 /* ── Chat rendering limits ── */
 // Most-recent messages rendered when a chat is opened. Older messages
 // are hidden behind a "Show earlier" button to keep loadChat fast on
@@ -267,6 +354,7 @@ function enableChatNameEdit(chatId) {
 }
 
 async function loadChat(chatId) {
+    pendingHandoff = null;
     if (chatId === currentChatId) {
         toggleSidebar(false);
         return;
@@ -355,6 +443,7 @@ async function loadChat(chatId) {
 }
 
 async function loadContextChat() {
+    pendingHandoff = null;
     // Start a fresh chat and ask the SERVER to attach the read-order
     // context files directly to the chosen provider (DeepSeek or Gemini).
     // The provider is chosen in a picker modal first; cancel aborts.
@@ -418,6 +507,7 @@ async function loadContextChat() {
 }
 
 async function newChat() {
+    pendingHandoff = null;
     // Choose the provider for this new chat first; cancel aborts.
     const _picked = await pickProvider();
     if (!_picked) { return; }
@@ -784,6 +874,7 @@ function hasPendingCommandWork() {
 
 function shouldQueueMessage() {
     if (isPaused) return true;
+    if (pendingHandoff || handoffInFlight) return true;
     // Queue while command work is pending ONLY under Auto-Allow. The
     // queue's job there is to wait out auto-executed commands so a
     // queued message does not race the next command group (issue #7).
@@ -812,6 +903,7 @@ let _queueFlushInFlight = false;
 
 function isAppIdleForFlush() {
     if (isProcessing) return false;
+    if (pendingHandoff || handoffInFlight) return false;
     if (isPaused) return false;
     if (taskQueue.length > 0) return false;
     if (autoAllowEnabled && hasPendingCommandWork()) return false;
@@ -864,6 +956,7 @@ async function maybeFlushQueueInjections() {
 }
 
 function processNextQueueTask() {
+    maybeRunHandoff();
     _processNextQueueTaskInner();
     maybeFlushQueueInjections();
     maybeRunDeferredRestartReport();
@@ -873,6 +966,7 @@ function processNextQueueTask() {
    once the app is genuinely idle. Called from every queue-drain point. */
 function maybeRunDeferredRestartReport() {
     if (!_deferredRestartReport) return;
+    if (pendingHandoff || handoffInFlight) return;
     if (isProcessing) return;
     if (hasPendingCommandWork()) return;
     const next = _deferredRestartReport;
@@ -888,6 +982,7 @@ function _processNextQueueTaskInner() {
         return;
     }
     if (isPaused) return;
+    if (pendingHandoff || handoffInFlight) return;   // goes to the new chat
     // Do not drain into a fresh prompt while Auto-Allow still has
     // command work pending -- the AI's feedback reply may have spawned
     // a new command group that must finish first (issue #7).
@@ -1070,10 +1165,10 @@ function updateUsageFooter(usage) {
     // once it is large -- this is the single biggest token lever.
     var ctxChars = usage.context_chars || 0;
     var ctxTok = Math.round(ctxChars * 0.3);
-    var ctxWarn = ctxTok >= 40000
+    var ctxWarn = ctxTok >= 45000
         ? ' &nbsp;|&nbsp; <span style="color:var(--accent-red)">context ' + _fmtTokens(ctxTok) +
-          ' tok &mdash; start a new chat to cut cost/turn</span>'
-        : (ctxTok >= 15000
+          ' tok &mdash; handoff due</span>'
+        : (ctxTok >= 30000
             ? ' &nbsp;|&nbsp; <span style="color:var(--color-queued)">context ' +
               _fmtTokens(ctxTok) + ' tok</span>'
             : '');
@@ -1132,7 +1227,7 @@ function addMessage(role, content, thinking = '', commands = [], historical = fa
             const codeEl = preEl.querySelector('code');
             if (!codeEl) return;
             const codeText = codeEl.textContent.trim();
-            if (/^<(queue[a-zA-Z_][\w-]*|command|attach|kaggle|research)>[\s\S]*<\/\1>$/.test(codeText)) {
+            if (/^<(queue[a-zA-Z_][\w-]*|command|attach|kaggle|research|handoff)>[\s\S]*<\/\1>$/.test(codeText)) {
                 preEl.remove();
                 return;
             }
@@ -1183,7 +1278,7 @@ function addMessage(role, content, thinking = '', commands = [], historical = fa
                     // Tag blocks (<command>/<attach>/<kaggle>) are already
                     // turned into cards from the commands array. Remove the
                     // raw block so it does not ALSO render as plain text.
-                    if (/^<(queue[a-zA-Z_][\w-]*|command|attach|kaggle|research)>[\s\S]*<\/\1>$/.test(codeText)) {
+                    if (/^<(queue[a-zA-Z_][\w-]*|command|attach|kaggle|research|handoff)>[\s\S]*<\/\1>$/.test(codeText)) {
                         preEl.remove();
                         return;
                     }
@@ -1451,7 +1546,17 @@ function createSkillSection(skillCmds, historical, group = null) {
         const body = document.createElement('div');
         body.className = 'skill-body';
 
-        if (skill === 'queue') {
+        if (skill === 'handoff') {
+            const note = document.createElement('pre');
+            note.className = 'skill-code';
+            note.textContent = (cmd && cmd.code) || '';
+            body.appendChild(note);
+            if (!historical) {
+                pendingHandoff = { payload: cmd.code };
+                // Runs now if idle; otherwise the queue drain picks it up.
+                setTimeout(maybeRunHandoff, 200);
+            }
+        } else if (skill === 'queue') {
             const res = (cmd && cmd.result) || {};
             const ok = document.createElement('div');
             ok.className = 'skill-ok';
@@ -1540,6 +1645,7 @@ function skillTitle(skill) {
         case 'kaggle': return 'Kaggle';
         case 'research': return 'Local research';
         case 'queue': return 'Background job';
+        case 'handoff': return 'Continue in a new chat';
         default: return skill;
     }
 }

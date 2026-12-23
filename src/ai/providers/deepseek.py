@@ -437,6 +437,7 @@ class DeepSeekProvider(AIProvider):
                     attach: 1, queueattach: 1,
                     kaggle: 1, queuekaggle: 1,
                     research: 1, queueresearch: 1,
+                    handoff: 1,
                 }};
 
                 clone.querySelectorAll('{code_block_selector}').forEach((block, idx) => {{
