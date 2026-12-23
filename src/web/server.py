@@ -150,15 +150,51 @@ except FileNotFoundError:
 MAX_WEBSOCKET_OUTPUT_BYTES = config.get("websocket", "max_output_bytes", default=150_000)
 TERMINAL_COMMAND_TEMPLATE = config.get("terminal", "command", default=["konsole", "-e", "bash", "-c", "{command}; exec bash"])
 FALLBACK_TERMINALS = config.get("terminal", "fallback_terminals", default=["gnome-terminal", "xterm"])
-OUTPUT_FILE_THRESHOLD = 20 * 1024  # 20 KB: above this, output is tailed
+OUTPUT_LIMIT = 6000
+OUTPUT_FILE_THRESHOLD = OUTPUT_LIMIT  # kept for compatibility with existing tests
 FILE_ATTACH_THRESHOLD = 3 * 1024   # 3 KB: above this, attach as a file
-PER_COMMAND_TAIL_BYTES = 3 * 1024  # 3 KB tail per command when over the ceiling
+PER_COMMAND_TAIL_BYTES = 2000  # tail budget when over OUTPUT_LIMIT
 
 # ── Output cache ──
 _output_cache = {}  # key: output_id, value: stdout string
 
+
 # ── Temporary directory for large outputs ──
 TMP_DIR = Path("data/tmp")
+OUTPUT_TMP_DIR = TMP_DIR / "outputs"
+
+def _cleanup_old_output_files(max_age_days: int = 7) -> None:
+    try:
+        if not OUTPUT_TMP_DIR.exists():
+            return
+        cutoff = time.time() - max_age_days * 86400
+        for p in OUTPUT_TMP_DIR.glob("*.txt"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+def _cap_output_with_notice(text: str, limit: int = OUTPUT_LIMIT) -> tuple[str, Path | None]:
+    if not text or len(text) <= limit:
+        return text, None
+    _cleanup_old_output_files(7)
+    OUTPUT_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    out_id = uuid.uuid4().hex[:12]
+    saved_path = (OUTPUT_TMP_DIR / f"{out_id}.txt").resolve()
+    saved_path.write_text(text, encoding="utf-8")
+    total_chars = len(text)
+    total_lines = text.count("\n") + 1
+    head = text[:3500]
+    tail = text[-2000:]
+    notice = (
+        f"\n... [output capped: {total_chars} chars, {total_lines} lines; "
+        f"full output saved to {saved_path} — use grep -n or sed -n to inspect] ...\n"
+    )
+    return head + notice + tail, saved_path
+
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # =============================================================================
@@ -375,6 +411,16 @@ async def lifespan(app: FastAPI):
         logger.exception("Usage backfill failed (non-fatal)")
 
     _boot_name = (config.get("ai", "provider", default="deepseek") or "deepseek").lower()
+    try:
+        if LAST_URL_FILE.exists():
+            _last_url = (json.loads(LAST_URL_FILE.read_text(encoding="utf-8")).get("url") or "").lower()
+            if "gemini.google.com" in _last_url:
+                _boot_name = "gemini"
+            elif "deepseek.com" in _last_url:
+                _boot_name = "deepseek"
+    except Exception as e:
+        logger.debug("boot provider inference from last url failed: %s", e)
+    _active_provider_name = _boot_name
     provider = _new_provider(_boot_name)
     # A failed DeepSeek connect must NOT kill the server. The browser is a
     # flaky dependency (ERR_NETWORK_CHANGED, a login wall, a slow DNS).
@@ -1532,6 +1578,25 @@ async def evaluate_browser(request: Request):
 
 
 # ── Supported extensions (single source of truth) ──
+
+def _quranlab_key():
+    """Public web key (qlk_v1_..., git-ignored .env). Empty when unset."""
+    import os
+    key = os.environ.get("QURANLAB_KEY", "")
+    if not key:
+        env = Path(__file__).resolve().parents[2] / ".env"
+        try:
+            for line in env.read_text(encoding="utf-8").splitlines():
+                if line.startswith("QURANLAB_KEY="):
+                    key = line.split("=", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    return key
+
+@app.get("/api/quranlab/key")
+async def quranlab_key():
+    return JSONResponse(content={"key": _quranlab_key()})
 
 @app.get("/api/supported-extensions")
 async def supported_extensions():

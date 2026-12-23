@@ -1,3 +1,4 @@
+from pathlib import Path
 """Skill dispatch for non-command skills (attach, kaggle, queue, ...).
 
 'command' is handled by the server's PTY path and never reaches here,
@@ -26,3 +27,19 @@ def get_handler(skill: str):
 
 
 __all__ = ["HANDLERS", "get_handler", "queue_runner"]
+
+
+HANDOFF_DIR = Path("data/handoffs")
+MAX_HANDOFF_CHARS = 3000
+
+def handle_handoff(payload: str, ctx: dict | None = None) -> dict:
+    text = (payload or "").strip()
+    if len(text) > MAX_HANDOFF_CHARS:
+        text = text[:MAX_HANDOFF_CHARS]
+    HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
+    chat_id = (ctx or {}).get("chat_id") or "default"
+    out_path = (HANDOFF_DIR / f"{chat_id}.md").resolve()
+    out_path.write_text(text, encoding="utf-8")
+    return {"status": "ok", "path": str(out_path), "chars": len(text)}
+
+HANDLERS["handoff"] = handle_handoff

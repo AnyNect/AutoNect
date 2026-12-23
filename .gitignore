@@ -66,3 +66,8 @@ certs/
 User/.context_cache/
 .agents/skills/quranlab-sdk/quranlab-sdk.checked
 .agents/
+quran-video-maker-ffmpeg
+src/quranlab
+tests/test_quranlab_engine.py
+tools/build_quranlab_table.py
+tests/fixtures/engine-vectors-v40.json

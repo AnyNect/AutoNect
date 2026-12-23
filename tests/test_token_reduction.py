@@ -10,11 +10,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.text.compress import compress, collapse_repeated_lines, verify
 
 
-def test_nonconsecutive_repeat_collapsed():
+def test_nonconsecutive_repeat_kept():
     line = "cd /home/zizouurl/Desktop/AutoNect && grep -rn foo src/ --include=*.py"
     src = "\n".join(["a", line, "b", line, "c", line, "d"])
     out = compress(src)
-    assert out.count(line) == 1, out
+    assert out.count(line) == 3, out
+    assert verify(src, out) == []
+
+def test_two_functions_keep_repeated_db_connect_line():
+    db_line = "    connection = database.connect(settings.url)  # keep every occurrence"
+    src = "\n".join([
+        "def first_handler(database, settings):",
+        db_line,
+        "    return 1",
+        "def second_handler(database, settings):",
+        db_line,
+        "    return 2",
+    ])
+    out = compress(src)
+    assert out.count(db_line) == 2, out
     assert verify(src, out) == []
 
 

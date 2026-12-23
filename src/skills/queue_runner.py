@@ -20,11 +20,15 @@ and its output never reaches the AI; a v2 could persist to disk.
 import shlex
 import subprocess
 import threading
+from pathlib import Path
 import time
 import uuid
 from typing import Dict, List, Optional
 
-MAX_INJECTION_BYTES = 60 * 1024  # cap a job's stdout in the injection block
+OUTPUT_LIMIT = 6000
+HEAD_KEEP = 3500
+TAIL_KEEP = 2000
+OUTPUT_TMP_DIR = Path("data/tmp/outputs")
 
 _jobs: Dict[str, dict] = {}
 _jobs_lock = threading.Lock()
@@ -48,13 +52,35 @@ def set_on_complete(cb):
 def _now() -> float:
     return time.time()
 
+def _prune_old_outputs(max_age_days: int = 7) -> None:
+    if not OUTPUT_TMP_DIR.exists():
+        return
+    cutoff = time.time() - max_age_days * 86400
+    for f in OUTPUT_TMP_DIR.glob("*.txt"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+
+def _cap_stream_with_notice(text: str, limit: int = OUTPUT_LIMIT) -> tuple[str, str | None]:
+    if not text or len(text) <= limit:
+        return text, None
+    _prune_old_outputs(7)
+    OUTPUT_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    saved = (OUTPUT_TMP_DIR / f"{uuid.uuid4().hex[:12]}.txt").resolve()
+    saved.write_text(text, encoding="utf-8")
+    total_chars = len(text)
+    total_lines = text.count("\n") + 1
+    notice = (
+        f"\n... [output capped: {total_chars} chars, {total_lines} lines; "
+        f"full output saved to {saved} — use grep -n or sed -n to inspect] ...\n"
+    )
+    return text[:HEAD_KEEP] + notice + text[-TAIL_KEEP:], str(saved)
+
 def _format_injection(job: dict) -> str:
-    out = job.get("stdout", "") or ""
-    err = job.get("stderr", "") or ""
-    if len(out) > MAX_INJECTION_BYTES:
-        out = f"...[truncated, showing last {MAX_INJECTION_BYTES} bytes]\n" + out[-MAX_INJECTION_BYTES:]
-    if len(err) > MAX_INJECTION_BYTES:
-        err = f"...[truncated, showing last {MAX_INJECTION_BYTES} bytes]\n" + err[-MAX_INJECTION_BYTES:]
+    out, _ = _cap_stream_with_notice(job.get("stdout", "") or "", OUTPUT_LIMIT // 2)
+    err, _ = _cap_stream_with_notice(job.get("stderr", "") or "", OUTPUT_LIMIT // 2)
     return (
         "[BACKGROUND JOB COMPLETE]\n"
         f"job      {job['job_id']}\n"

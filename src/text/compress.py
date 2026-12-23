@@ -83,7 +83,6 @@ def verify(original, compressed):
 def compress(text, max_lines=0):
  cleaned = strip_ansi(text)
  out = collapse_runs(cleaned)
- out = collapse_repeated_lines(out)
  if max_lines and out.count(chr(10)) + 1 > max_lines:
   lines = out.splitlines()
   head = max_lines // 2
