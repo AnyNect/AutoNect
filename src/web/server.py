@@ -29,6 +29,8 @@ from src.ai.providers.gemini import GeminiProvider
 from src.database import (get_chat_provider, get_chat_usage, backfill_usage,
                             chat_context_chars, record_context)
 from src.text.pricing import usage_for as _usage_for
+from src.text.context_budget import (context_notice_line,
+                                   extra_text_files_chars)
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
 from src.skills import queue_runner as _queue_runner
@@ -860,6 +862,7 @@ async def chat(request: ChatRequest):
         logger.info("Injected %d bytes of background-job output", len(injected))
 
     def send_and_get():
+        nonlocal full_prompt
         # Load Context: attach the read-order files DIRECTLY to DeepSeek
         # and send a short instruction, instead of making the model run
         # the read-order fetch loop. 2026-10-07.
@@ -882,8 +885,25 @@ async def chat(request: ChatRequest):
             # drop the system prompt on a fresh session.
             if is_new_chat and SYSTEM_PROMPT:
                 instruction = SYSTEM_PROMPT + "\n\n" + instruction
+            # Context budget notice: the web provider re-bills the whole
+            # conversation every turn. When the context is large, tell the
+            # model to plan a handoff. 2026-12-28.
+            _ctx = (chat_context_chars(request.session_id)
+                    + len(instruction)
+                    + extra_text_files_chars(paths))
+            _notice = context_notice_line(_ctx)
+            if _notice:
+                instruction = instruction + "\n\n" + _notice
+                logger.info("Context budget notice (load_context): %s", _notice)
             provider.send_prompt(instruction)
             return provider.get_response()
+
+        # Context budget notice: same nudge as the load_context path.
+        _ctx = chat_context_chars(request.session_id) + len(full_prompt)
+        _notice = context_notice_line(_ctx)
+        if _notice:
+            full_prompt = full_prompt + "\n\n" + _notice
+            logger.info("Context budget notice: %s", _notice)
 
         # If the assembled prompt exceeds the output-file threshold, attach
         # it as a file (mirroring the large-command-output path) instead of
