@@ -1359,16 +1359,13 @@ CONTEXT_ROOT = Path("User")
 # ~196 KB/turn. Files listed here are attached as a HEAD slice (their
 # newest entries) materialised into a cache dir. The originals are
 # never modified. Small reference files are attached whole.
-CONTEXT_HEAD_LIMIT = {
-    "NEXT_SESSION.md": 12_000,
-    "projects/AutoNect/HANDOFF.md": 16_000,
-    "projects/Raji'/HANDOFF.md": 12_000,
-    # 2026-12-16: quran_progress.md (newest-first check-ins) and FOR_AI.md
-    # were attached WHOLE -- 27.3K + 12.0K chars (~11.8K tok) every Load
-    # Context. The newest check-ins and the read order are all in the head.
-    "personal/quran_progress.md": 8_000,
-    "FOR_AI.md": 6_000,
-}
+# 2026-12-30: limits REMOVED. The head slices cut exactly the files the
+# AI needs at session start (Raji HANDOFF 158K -> 12K, quran_progress
+# 30K -> 8K, FOR_AI 12K -> 6K), which cost more in re-read commands than
+# it saved in tokens. Every read-order file is attached WHOLE. The
+# _materialize() mechanism is kept for a future cap -- add entries here
+# only for files that are NOT needed whole.
+CONTEXT_HEAD_LIMIT = {}
 CONTEXT_CACHE_DIR = CONTEXT_ROOT / ".context_cache"
 
 

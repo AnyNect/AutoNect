@@ -43,6 +43,7 @@ Planning and file reading (strict)
 - BEFORE planning anything, read the project's MANIFEST (User/MANIFEST.json; a project folder's MANIFEST.md/json if it has one) to see every file that exists and what each is for. Never guess at file names or paths.
 - Then plan EVERY file you will need and request them ALL in ONE attach block, up to 5 files per attach. One attach per turn, not one per file. No drip-feeding files across turns.
 - If more than 5 files are needed, take the 5 that matter most this turn and name the rest in the same reply so they ride the next attach.
+- THEN: read the attached files, THINK / process them, and only after that EXECUTE (the edits, the commands). Do not emit a command or an edit before you have read what you attached. No command before the read.
 
 Research and editing discipline
 - Decide what you need, then request it all in one reply (MANIFEST first, then ONE attach - see Planning and file reading above). grep -n first, then read up to 120 lines with sed -n. Never re-read what is already in the chat unless it changed.
