@@ -867,36 +867,84 @@ async def chat(request: ChatRequest):
         # and send a short instruction, instead of making the model run
         # the read-order fetch loop. 2026-10-07.
         if request.load_context:
-            paths = _resolve_context_files()
-            logger.info("Load Context: attaching %d file(s)", len(paths))
-            if paths:
-                selector = provider.selectors.get("file_input", "input[type='file']")
-                provider.page.wait_for_selector(selector, state="attached", timeout=10000)
-                provider.page.set_input_files(selector, paths)
-            instruction = (
+            units, truncated, skipped = _plan_context(
+                CONTEXT_TURN_MAX_CHARS, CONTEXT_TOTAL_CHAR_BUDGET)
+            turns = _group_context_turns(units, CONTEXT_TURN_MAX_CHARS)
+            n_turns = len(turns)
+            total_chars = 0
+            for u in units:
+                try:
+                    total_chars += Path(u[0]).stat().st_size
+                except OSError:
+                    pass
+            logger.info("Load Context: %d unit(s), %d turn(s), ~%d chars",
+                        len(units), n_turns, total_chars)
+            if truncated:
+                logger.warning("Load Context: head-limited: %s",
+                               ", ".join(f"{r} {t}/{f}" for r, t, f in truncated))
+            if skipped:
+                logger.warning("Load Context: skipped: %s", ", ".join(skipped))
+
+            selector = provider.selectors.get("file_input", "input[type='file']")
+            last_response = None
+            final_instruction = (
                 "The session-start context files are attached. Read them, then "
                 "follow the session-start protocol in FOR_AI.md: run the "
                 "session-start protocol (prayer-now + date), read the newest row "
                 "of personal/quran_progress.md, and open with the daily check-in. "
                 "Do not re-fetch these files; they are attached."
             )
-            # New chats get the system prompt prepended, as in the normal
-            # path. Keep that behaviour so load_context does not silently
-            # drop the system prompt on a fresh session.
-            if is_new_chat and SYSTEM_PROMPT:
-                instruction = SYSTEM_PROMPT + "\n\n" + instruction
-            # Context budget notice: the web provider re-bills the whole
-            # conversation every turn. When the context is large, tell the
-            # model to plan a handoff. 2026-12-28.
-            _ctx = (chat_context_chars(request.session_id)
-                    + len(instruction)
-                    + extra_text_files_chars(paths))
-            _notice = context_notice_line(_ctx)
-            if _notice:
-                instruction = instruction + "\n\n" + _notice
-                logger.info("Context budget notice (load_context): %s", _notice)
-            provider.send_prompt(instruction)
-            return provider.get_response()
+            if truncated or skipped:
+                _bits = []
+                for r, t, f in truncated:
+                    _bits.append(f"{r} (newest {t} of {f} bytes attached; older entries on disk)")
+                for r in skipped:
+                    _bits.append(r)
+                final_instruction += (
+                    "\n\nNOTE: the conversation budget only allowed these files to be "
+                    "partly or not at all loaded: " + "; ".join(_bits) +
+                    ". Read the rest from disk if you need it."
+                )
+            for idx, turn in enumerate(turns, 1):
+                paths = [u[0] for u in turn]
+                try:
+                    provider.page.wait_for_selector(selector, state="attached", timeout=10000)
+                    provider.page.set_input_files(selector, paths)
+                except Exception as e:
+                    logger.error("Load Context: attach failed on turn %d/%d: %s",
+                                 idx, n_turns, e)
+                    raise
+                if idx < n_turns:
+                    prompt = (
+                        f"[LOAD CONTEXT - part {idx} of {n_turns}]\n"
+                        f"Session-start context files are attached (part {idx} of {n_turns}). "
+                        f"Reply with exactly: \"Part {idx} received. Waiting for part {idx + 1}.\" "
+                        f"Do not start working yet; more parts follow."
+                    )
+                    if idx == 1 and is_new_chat and SYSTEM_PROMPT:
+                        prompt = SYSTEM_PROMPT + "\n\n" + prompt
+                    provider.send_prompt(prompt)
+                    last_response = provider.get_response()
+                    continue
+                instruction = final_instruction
+                if idx == 1 and is_new_chat and SYSTEM_PROMPT:
+                    instruction = SYSTEM_PROMPT + "\n\n" + instruction
+                _ctx = (chat_context_chars(request.session_id)
+                        + len(instruction)
+                        + total_chars)
+                _notice = context_notice_line(_ctx)
+                if _notice:
+                    instruction = instruction + "\n\n" + _notice
+                    logger.info("Context budget notice (load_context): %s", _notice)
+                provider.send_prompt(instruction)
+                last_response = provider.get_response()
+            if n_turns == 0:
+                instruction = final_instruction
+                if is_new_chat and SYSTEM_PROMPT:
+                    instruction = SYSTEM_PROMPT + "\n\n" + instruction
+                provider.send_prompt(instruction)
+                last_response = provider.get_response()
+            return last_response
 
         # Context budget notice: same nudge as the load_context path.
         _ctx = chat_context_chars(request.session_id) + len(full_prompt)
@@ -1423,6 +1471,172 @@ def _resolve_context_files():
             logger.warning("context file missing, skipped: %s", cand)
     logger.info("Load Context: %d file(s), %d bytes total", len(out), total)
     return out
+
+
+# 2026-12-30: DeepSeek's web UI rejects a single message whose input text
+# exceeds ~40,000 chars ("Content is too long. Please shorten it and try
+# again."), and the reported per-conversation cap is ~148,000 chars.
+# Load Context used to attach every read-order file in one turn (~242 KB)
+# and hit both walls. Now:
+#   - ESSENTIAL files load first; a file that cannot fit the budget gets
+#     a HEAD slice (newest entries first) instead of being dropped.
+#   - OPTIONAL files are added only while the budget has room (whole).
+#   - a file that fits the budget but exceeds one message is split into
+#     part files and delivered across turns.
+CONTEXT_TURN_MAX_CHARS = 36_000
+CONTEXT_TOTAL_CHAR_BUDGET = int(os.environ.get("AUTONECT_CONTEXT_BUDGET", "140000"))
+
+_CONTEXT_ESSENTIAL = [
+    "FOR_AI.md",
+    "personal/quran_progress.md",
+    "NEXT_SESSION.md",
+    "projects/AutoNect/HANDOFF.md",
+    "projects/AutoNect/AI_CONTEXT.md",
+    "handoff/SESSION_LOG_" + __import__("datetime").date.today().isoformat() + ".md",
+    "projects/Raji'/HANDOFF.md",
+]
+
+_CONTEXT_OPTIONAL = [
+    "projects/Raji'/INDEX.md",
+    "projects/Raji'/training/README.md",
+    "projects/Apprenticeship/INDEX.md",
+    "handoff/SESSION_LOG_INDEX.md",
+    "projects/AutoNect/DEEPSEEK.md",
+]
+
+
+def _ctx_cache_path(rel, suffix):
+    CONTEXT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    stem = rel[:-3] if rel.endswith(".md") else rel
+    safe = stem.replace("/", "__").replace("'", "_").replace(" ", "_")
+    return CONTEXT_CACHE_DIR / (safe + suffix)
+
+
+def _materialize_head(rel, src, limit):
+    """Write the first `limit` bytes of src to a cache file (newest-first)."""
+    cache = _ctx_cache_path(rel, ".head.md")
+    data = src.read_bytes()[:limit]
+    cut = data.rfind(b"\n")
+    if cut > 0:
+        data = data[: cut + 1]
+    marker = (
+        b"\n<!-- context truncated: attached newest "
+        + str(len(data)).encode()
+        + b" of "
+        + str(src.stat().st_size).encode()
+        + b" bytes to fit the conversation budget; full file on disk -->\n"
+    )
+    cache.write_bytes(data + marker)
+    logger.info("Context head-limit: %s %d -> %d bytes",
+                rel, src.stat().st_size, len(data) + len(marker))
+    return str(cache.resolve())
+
+
+def _materialize_slice(rel, src, start, end, part_no, total_parts):
+    """Write bytes [start:end) of src as one delivery part."""
+    cache = _ctx_cache_path(rel, f".part{part_no}of{total_parts}.md")
+    with open(src, "rb") as f:
+        f.seek(start)
+        data = f.read(end - start)
+    cut = data.rfind(b"\n")
+    if cut > 0 and end < src.stat().st_size:
+        data = data[: cut + 1]
+    header = (f"<!-- {rel} (part {part_no} of {total_parts}) -->\n").encode()
+    cache.write_bytes(header + data)
+    return str(cache.resolve())
+
+
+def _emit_units(rel, src, take, full_size, max_chars, units):
+    """Append delivery unit(s) for `take` bytes of one file."""
+    if take >= full_size and full_size <= max_chars:
+        units.append((str(src.resolve()), rel, 1, 1))
+        return
+    if take <= max_chars:
+        units.append((_materialize_head(rel, src, take), rel, 1, 1))
+        return
+    nparts = (take + max_chars - 1) // max_chars
+    for i in range(nparts):
+        start = i * max_chars
+        end = min(take, start + max_chars)
+        units.append((_materialize_slice(rel, src, start, end, i + 1, nparts),
+                      rel, i + 1, nparts))
+
+
+def _plan_context(max_chars, budget):
+    """Decide which read-order files to load and how much of each.
+
+    Returns (units, truncated, skipped).
+      units:     list of (attach_path, rel, part_no, total_parts)
+      truncated: [(rel, taken_bytes, full_bytes)]
+      skipped:   [rel]  (missing, or optional and over budget)
+    """
+    units = []
+    truncated = []
+    skipped = []
+    used = 0
+
+    def _take(rel, allowance):
+        nonlocal used
+        cand = CONTEXT_ROOT / rel
+        if not cand.exists():
+            logger.warning("context file missing, skipped: %s", cand)
+            skipped.append(rel)
+            return
+        try:
+            size = cand.stat().st_size
+        except OSError:
+            skipped.append(rel)
+            return
+        take = min(size, allowance)
+        if take <= 0:
+            skipped.append(rel)
+            return
+        if take < size:
+            truncated.append((rel, take, size))
+        used += take
+        _emit_units(rel, cand, take, size, max_chars, units)
+
+    for rel in _CONTEXT_ESSENTIAL:
+        _take(rel, budget - used)
+
+    for rel in _CONTEXT_OPTIONAL:
+        cand = CONTEXT_ROOT / rel
+        if not cand.exists():
+            skipped.append(rel)
+            continue
+        try:
+            sz = cand.stat().st_size
+        except OSError:
+            skipped.append(rel)
+            continue
+        if used + sz <= budget:
+            used += sz
+            units.append((str(cand.resolve()), rel, 1, 1))
+        else:
+            skipped.append(rel)
+
+    return units, truncated, skipped
+
+
+def _group_context_turns(units, max_chars):
+    """Group units into turns, each turn's total attachment size <= max_chars."""
+    turns = []
+    cur = []
+    cur_size = 0
+    for unit in units:
+        try:
+            sz = Path(unit[0]).stat().st_size
+        except OSError:
+            sz = 0
+        if cur and cur_size + sz > max_chars:
+            turns.append(cur)
+            cur = []
+            cur_size = 0
+        cur.append(unit)
+        cur_size += sz
+    if cur:
+        turns.append(cur)
+    return turns
 
 
 @app.get("/api/context/for-ai")
