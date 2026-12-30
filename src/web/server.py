@@ -867,7 +867,7 @@ async def chat(request: ChatRequest):
         # and send a short instruction, instead of making the model run
         # the read-order fetch loop. 2026-10-07.
         if request.load_context:
-            units, truncated, skipped = _plan_context(
+            units, truncated, skipped, available = _plan_context(
                 CONTEXT_TURN_MAX_CHARS, CONTEXT_TOTAL_CHAR_BUDGET)
             turns = _group_context_turns(units, CONTEXT_TURN_MAX_CHARS)
             n_turns = len(turns)
@@ -884,6 +884,8 @@ async def chat(request: ChatRequest):
                                ", ".join(f"{r} {t}/{f}" for r, t, f in truncated))
             if skipped:
                 logger.warning("Load Context: skipped: %s", ", ".join(skipped))
+            if available:
+                logger.info("Load Context: %d file(s) left for on-demand attach", len(available))
 
             selector = provider.selectors.get("file_input", "input[type='file']")
             last_response = None
@@ -904,6 +906,11 @@ async def chat(request: ChatRequest):
                     "\n\nNOTE: the conversation budget only allowed these files to be "
                     "partly or not at all loaded: " + "; ".join(_bits) +
                     ". Read the rest from disk if you need it."
+                )
+            if available:
+                final_instruction += (
+                    "\n\nNOT LOADED (attach what you need yourself - do not guess): "
+                    + ", ".join(f"{r} ({max(1, sz // 1024)}K)" for r, sz in available)
                 )
             for idx, turn in enumerate(turns, 1):
                 paths = [u[0] for u in turn]
@@ -1486,22 +1493,16 @@ def _resolve_context_files():
 CONTEXT_TURN_MAX_CHARS = 36_000
 CONTEXT_TOTAL_CHAR_BUDGET = int(os.environ.get("AUTONECT_CONTEXT_BUDGET", "140000"))
 
+# 2026-12-30 (later): only the MUST-HAVE files are loaded automatically.
+# Everything else is listed (path + size) in the final instruction, so the AI
+# can attach what it needs itself -- the system prompt makes the User MANIFEST
+# the first read, and the MANIFEST lists every User/ file.
 _CONTEXT_ESSENTIAL = [
     "FOR_AI.md",
+    "MANIFEST.json",
     "personal/quran_progress.md",
     "NEXT_SESSION.md",
-    "projects/AutoNect/HANDOFF.md",
-    "projects/AutoNect/AI_CONTEXT.md",
     "handoff/SESSION_LOG_" + __import__("datetime").date.today().isoformat() + ".md",
-    "projects/Raji'/HANDOFF.md",
-]
-
-_CONTEXT_OPTIONAL = [
-    "projects/Raji'/INDEX.md",
-    "projects/Raji'/training/README.md",
-    "projects/Apprenticeship/INDEX.md",
-    "handoff/SESSION_LOG_INDEX.md",
-    "projects/AutoNect/DEEPSEEK.md",
 ]
 
 
@@ -1565,57 +1566,50 @@ def _emit_units(rel, src, take, full_size, max_chars, units):
 def _plan_context(max_chars, budget):
     """Decide which read-order files to load and how much of each.
 
-    Returns (units, truncated, skipped).
+    Returns (units, truncated, skipped, available):
       units:     list of (attach_path, rel, part_no, total_parts)
       truncated: [(rel, taken_bytes, full_bytes)]
-      skipped:   [rel]  (missing, or optional and over budget)
+      skipped:   [rel]  (essential but missing / no room)
+      available: [(rel, size)]  files NOT loaded -- the model may attach them
     """
     units = []
     truncated = []
     skipped = []
+    available = []
     used = 0
 
-    def _take(rel, allowance):
-        nonlocal used
+    for rel in _CONTEXT_ESSENTIAL:
         cand = CONTEXT_ROOT / rel
         if not cand.exists():
             logger.warning("context file missing, skipped: %s", cand)
             skipped.append(rel)
-            return
+            continue
         try:
             size = cand.stat().st_size
         except OSError:
             skipped.append(rel)
-            return
-        take = min(size, allowance)
+            continue
+        take = min(size, budget - used)
         if take <= 0:
             skipped.append(rel)
-            return
+            continue
         if take < size:
             truncated.append((rel, take, size))
         used += take
         _emit_units(rel, cand, take, size, max_chars, units)
 
-    for rel in _CONTEXT_ESSENTIAL:
-        _take(rel, budget - used)
-
-    for rel in _CONTEXT_OPTIONAL:
+    for rel in CONTEXT_READ_ORDER:
+        if rel in _CONTEXT_ESSENTIAL:
+            continue
         cand = CONTEXT_ROOT / rel
         if not cand.exists():
-            skipped.append(rel)
             continue
         try:
-            sz = cand.stat().st_size
+            available.append((rel, cand.stat().st_size))
         except OSError:
-            skipped.append(rel)
             continue
-        if used + sz <= budget:
-            used += sz
-            units.append((str(cand.resolve()), rel, 1, 1))
-        else:
-            skipped.append(rel)
 
-    return units, truncated, skipped
+    return units, truncated, skipped, available
 
 
 def _group_context_turns(units, max_chars):
