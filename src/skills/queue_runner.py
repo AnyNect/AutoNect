@@ -19,6 +19,8 @@ and its output never reaches the AI; a v2 could persist to disk.
 """
 import shlex
 import subprocess
+
+from src.text.command_ref import command_label
 import threading
 from pathlib import Path
 import time
@@ -84,7 +86,7 @@ def _format_injection(job: dict) -> str:
     return (
         "[BACKGROUND JOB COMPLETE]\n"
         f"job      {job['job_id']}\n"
-        f"command  {job['command']}\n"
+        f"command  {command_label(job['command'])}\n"
         f"exit     {job.get('exit_code', -1)}\n"
         f"runtime  {job.get('runtime_s', 0):.1f}s\n"
         "stdout:\n"

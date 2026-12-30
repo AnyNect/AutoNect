@@ -48,11 +48,16 @@ def test_verified_tokens_survive():
     assert verify(src, out) == []
 
 
-def test_context_head_limits_cover_all_large_files():
+def test_context_head_limits_removed():
+    """2026-12-30 decision: read-order files attach WHOLE.
+
+    Head slices cut the files the AI needs at session start, which cost
+    more in re-read commands than it saved in tokens.  The budget path
+    (_plan_context, 140k) does any slicing it needs; the legacy per-file
+    head limit stays empty.
+    """
     from src.web import server
-    for rel in ("personal/quran_progress.md", "FOR_AI.md"):
-        assert rel in server.CONTEXT_HEAD_LIMIT, rel
-        assert server.CONTEXT_HEAD_LIMIT[rel] <= 10_000
+    assert server.CONTEXT_HEAD_LIMIT == {}
 
 
 def test_output_thresholds_tightened():

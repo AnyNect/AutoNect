@@ -31,6 +31,7 @@ from src.database import (get_chat_provider, get_chat_usage, backfill_usage,
 from src.text.pricing import usage_for as _usage_for
 from src.text.context_budget import (context_notice_line,
                                    extra_text_files_chars)
+from src.text.command_ref import command_label
 from src.parser.commands import extract_commands, _make_entry
 from src.skills import get_handler as _get_skill_handler
 from src.skills import queue_runner as _queue_runner
@@ -556,7 +557,7 @@ def _tail_bytes(text: str, n: int) -> str:
 def build_wrapped_command_output(command: str, exit_code: int, stdout: str, stderr: str) -> str:
     return (
         f"[SYSTEM_COMMAND_OUTPUT]\n"
-        f"Command: {command}\n"
+        f"Command: {command_label(command)}\n"
         f"Exit code: {exit_code}\n"
         f"stdout:\n{stdout}\n"
         f"stderr:\n{stderr}\n"
@@ -569,7 +570,7 @@ def build_wrapped_commands_output(commands: list[dict]) -> str:
     for cmd in commands:
         parts.append(
             f"[SYSTEM_COMMAND_OUTPUT]\n"
-            f"Command: {cmd.get('command', '')}\n"
+            f"Command: {command_label(cmd.get('command', ''))}\n"
             f"Exit code: {cmd.get('exit_code', -1)}\n"
             f"stdout:\n{cmd.get('stdout', '')}\n"
             f"stderr:\n{cmd.get('stderr', '')}\n"
@@ -1120,7 +1121,7 @@ async def ai_feedback(request: AIFeedbackRequest):
         def _assemble(cmd_list):
             out = ""
             for cmd in cmd_list:
-                out += f"Command: {cmd.get('command', '')}\n"
+                out += f"Command: {command_label(cmd.get('command', ''))}\n"
                 out += f"Exit code: {cmd.get('exit_code', -1)}\n"
                 out += f"stdout:\n{cmd.get('stdout', '')}\n"
                 out += f"stderr:\n{cmd.get('stderr', '')}\n\n"
@@ -1133,7 +1134,7 @@ async def ai_feedback(request: AIFeedbackRequest):
             # separately over /ws/execute.  A pipe-joined header told
             # the AI the blocks ran as `A | B | C`, which is false.
             command_display = " ; ".join(
-                c.get('command', '') for c in cmds) or "multiple commands"
+                command_label(c.get('command', '')) for c in cmds) or "multiple commands"
 
         # TOKEN OPTIMIZER (2026-12-08): losslessly compress stdout/stderr
         # BEFORE any destructive tail. compress() strips ANSI and collapses
@@ -1189,7 +1190,7 @@ async def ai_feedback(request: AIFeedbackRequest):
                 ]
                 stdout_content = _assemble(cmds)
                 command_display = " ; ".join(
-                    c.get('command', '') for c in cmds) or command_display
+                    command_label(c.get('command', '')) for c in cmds) or command_display
             else:
                 stdout_content = _tail_bytes(stdout_content, PER_COMMAND_TAIL_BYTES)
 
